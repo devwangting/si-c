@@ -145,16 +145,16 @@ static Theme make_theme(const char *name)
         t.panel = 16;   /* editor, lists, info */
         t.panel_alt = 235;
         t.current = 237;
-        t.status_bg = 16;
-        t.accent_bg = 18;
+        t.status_bg = 2;   /* tmux green status line */
+        t.accent_bg = 2;
         t.border = 240;
         t.fg = 252;
         t.dim = 244;
-        t.selection_fg = 255;
+        t.selection_fg = 16;
         t.light = 255;
         t.shadow = 240;
-        t.title_bg = 18;
-        t.title_fg = 255;
+        t.title_bg = 2;
+        t.title_fg = 16;
         t.title_inactive_bg = 235;
         t.title_inactive_fg = 244;
         t.syn[HL_NORMAL] = 252;
@@ -215,8 +215,8 @@ void app_layout(App *a)
 
     a->too_small = a->rows < 12 || a->cols < 60;
     if (a->too_small) {
-        a->content_top = 5;
-        a->content_height = SI_MAX(1, a->rows - 9);
+        a->content_top = 3;
+        a->content_height = SI_MAX(1, a->rows - 5);
         a->lw = a->cols / 3;
         a->rw = 0;
         a->cw = SI_MAX(1, a->cols - a->lw - 1);
@@ -241,8 +241,8 @@ void app_layout(App *a)
         a->lw = 0;
         a->rw = 0;
         a->cw = SI_MAX(1, a->cols - 2);
-        a->content_top = 5;
-        a->content_height = SI_MAX(1, a->rows - 9);
+        a->content_top = 3;
+        a->content_height = SI_MAX(1, a->rows - 5);
         a->top_h = a->content_height;
         a->bottom_h = 0;
         a->right_top_h = a->content_height;
@@ -297,8 +297,8 @@ void app_layout(App *a)
     a->gutter_w = SI_MAX(3, digits_for(available));
     if (a->gutter_w > 6)
         a->gutter_w = 6;
-    a->content_top = 5;
-    a->content_height = SI_MAX(1, a->rows - 9);
+    a->content_top = 3;
+    a->content_height = SI_MAX(1, a->rows - 5);
     usable_h = a->content_height - 1; /* one divider row per column */
     if (usable_h < 4)
         usable_h = SI_MAX(1, a->content_height);
@@ -8277,7 +8277,7 @@ void app_use_theme(App *a, const char *name)
         a->theme.panel = 0;
         a->theme.panel_alt = 8;
         a->theme.current = 8;
-        a->theme.status_bg = 0;
+        a->theme.status_bg = 2;
         a->theme.title_inactive_bg = 8;
         a->theme.fg = 15;
         a->theme.dim = 7;
@@ -8285,6 +8285,10 @@ void app_use_theme(App *a, const char *name)
         a->theme.shadow = 8;
         a->theme.light = 15;
         a->theme.title_inactive_fg = 7;
+        a->theme.accent_bg = 2;
+        a->theme.title_bg = 2;
+        a->theme.title_fg = 0;
+        a->theme.selection_fg = 0;
     }
 }
 

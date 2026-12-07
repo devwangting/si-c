@@ -77,11 +77,11 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   Quit (`Ctrl+Q`) remains in the **Help** menu.
 - **Variable highlighting**: `F8` highlights all occurrences of the current variable in the
   visible area and the CODE panel.
-- **Windows 95 style UI**: black work areas, gray/white raised/inset bevels, navy title
-  bars, and 3D buttons that press in on mouse-down and execute on release. The original
-  dark/light color themes remain available.
-- **Themes and mouse**: `win95` (default), dark, and light themes; SGR mouse click, drag
-  selection, wheel, and four draggable splitters.
+- **tmux-style flat UI**: black work areas, thin `│`/`─` pane borders, green/black focused
+  pane titles and status bar, yellow find/message highlights, and flat `[ _ ] [ □ ] [ × ]`
+  window controls. No bevels or drop shadows.
+- **Themes and mouse**: `win95` (default, tmux-style flat), dark, and light themes; SGR
+  mouse click, drag selection, wheel, and four draggable splitters.
 - **Project cache**: `.si-index` stores files, symbols, call edges, and variable-use relations,
   validated by file size and mtime to avoid repeated indexing.
 - **Recent projects**: launched without arguments, shows a list of recently opened/created
@@ -93,27 +93,27 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 ## Interface
 
 ```text
- SI-C - demo  [main.c]                                   _  □  ×
+ SI-C - demo  [main.c]                                   [_] [□] [×]
  Project  Navigate  Compile  Format  Help
- FILE OUTLINE             ▐ main.c                     ▐ PROJECT FILES (3)
- macro  GREETING       L4 ▐  1 │ #include <stdio.h>    ▐> main.c
- struct Point          L6 ▐  2 │ #include "util.h"     ▐  util.c
- typedef Point         L9 ▐ ...│                       ▐  util.h
- fn     helper        L11 ▐ 18 │     Point p = {1, 2}; ▐
- fn     main          L16 ▐ 19 │     printf(...);      ▐
- var    global_counter L23▐ 20 │     return add(...);  ▐
-                          ▐ CODE  p  main.c:18 ▄▄▄▄▄▄▄▄▐ CALL FLOW  helper ▄▄▄▄▄
-                          ▐ 17 │ {                     ▐ static int helper  main.c:11
-                          ▐ 18 │     Point p = {1, 2}; ▐ CALLERS (1)
-                          ▐ 19 │     printf(...);      ▐ ↳ int main(void)   main.c:16
-                          ▐ 20 │     return add(...);  ▐
+ FILE OUTLINE ────────────│ main.c ────────────────────│ PROJECT FILES (3) ─────────
+ macro  GREETING       L4 │  1 │ #include <stdio.h>    │> main.c
+ struct Point          L6 │  2 │ #include "util.h"     │  util.c
+ typedef Point         L9 │ ...│                       │  util.h
+ fn     helper        L11 │ 18 │     Point p = {1, 2}; │
+ fn     main          L16 │ 19 │     printf(...);      │
+ var    global_counter L23│ 20 │     return add(...);  │
+                          │ ↕ CODE  p  main.c:18 ──────│ ↕ CALL FLOW  helper ───
+                          │ 17 │ {                     │ static int helper  main.c:11
+                          │ 18 │     Point p = {1, 2}; │ CALLERS (1)
+                          │ 19 │     printf(...);      │ ↳ int main(void)   main.c:16
+                          │ 20 │     return add(...);  │
  F2 outline  ^F3 flow  ^F4 editor  F3 next  F4 prev  F7 files  ^R context  ^F find  ^S save  F1 help
  Ln 18, Col 11  saved  fn:main
 ```
 
-The content area is framed by a two-row Win95-style bevel: a white highlight row plus a
-gray face row on top, and a gray face row plus a dark shadow row on the bottom, with
-`▌`/`▐` side edges. The five panes keep their own title bars and 3D dividers inside it.
+Panes are separated by tmux-style thin `│`/`─` borders. The focused pane's title and the
+separators around it are green; the bottom status bar is green with black text. The
+top-right window controls are flat `[ _ ] [ □ ] [ × ]` text buttons.
 All four splitters can be dragged with the mouse: left column/editor, editor/right column,
 editor/CODE, and file list/CALL FLOW. Hovering over a splitter shows `↔` / `↕` handles and
 the current ratio.
@@ -385,7 +385,7 @@ and `Press Alt/Option+R to build call/variable tables`; it does not rebuild sile
 - **Global variables and enum constants are red; function locals/parameters are light blue**.
 - Locals are approximated with function-level scope; locals take precedence when names
   collide.
-- The default Windows 95 theme is available via `SI_THEME=win95` / `--theme=win95`;
+- The default flat tmux-style theme is available via `SI_THEME=win95` / `--theme=win95`;
   `light` and `dark` remain available.
 - 256-color terminals show the full palette; 16-color terminals degrade automatically.
 

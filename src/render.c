@@ -184,13 +184,11 @@ static void cell(Str *out, const char *text, int width, int bg, int fg,
     sgr_reset(out);
 }
 
-static void sep_cell(Str *out, App *a)
+static void sep_cell(Str *out, App *a, bool active)
 {
-    /* Two adjacent Win95 windows: the left edge is shadow, the right
-     * edge is highlight.  A half block shows both in one column. */
-    sgr_bg(out, a->theme.shadow);
-    sgr_fg(out, a->theme.light);
-    str_puts(out, "\xe2\x96\x90"); /* right half block */
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, active ? a->theme.accent_bg : a->theme.dim);
+    str_puts(out, "\xe2\x94\x82");
     sgr_reset(out);
 }
 
@@ -205,49 +203,31 @@ static void draw_button(Str *out, App *a, int x, int y, int w, int h,
                         const char *label, bool pressed)
 {
     const Theme *t = &a->theme;
-    int i;
     int lw = (int)utf8_text_width(label, strlen(label));
+    int total;
     int lx;
     int ly;
 
-    if (w < 4 || h < 3)
+    if (w < 4 || h < 1)
         return;
-    for (i = 0; i < h; i++) {
-        sgr_move(out, y + i, x);
-        if (i == 0) {
-            int j;
-            sgr_bg(out, t->face);
-            sgr_fg(out, pressed ? t->shadow : t->light);
-            for (j = 0; j < w; j++)
-                str_puts(out, "\xe2\x96\x80");
-        } else if (i == h - 1) {
-            int j;
-            sgr_bg(out, t->face);
-            sgr_fg(out, pressed ? t->light : t->shadow);
-            for (j = 0; j < w; j++)
-                str_puts(out, "\xe2\x96\x84");
-        } else {
-            sgr_bg(out, t->face);
-            sgr_fg(out, pressed ? t->shadow : t->light);
-            str_puts(out, "\xe2\x96\x8c");
-            fill_cells(out, t->face, w - 2);
-            sgr_bg(out, t->face);
-            sgr_fg(out, pressed ? t->light : t->shadow);
-            str_puts(out, "\xe2\x96\x90");
-        }
-        sgr_reset(out);
-    }
+    ly = y + (h - 1) / 2;
     if (lw > w - 4)
         lw = w - 4;
-    lx = x + 1 + (w - 2 - lw) / 2;
-    if (pressed && lx + lw < x + w - 1)
-        lx++;
-    ly = y + (h - 1) / 2;
+    if (lw < 0)
+        lw = 0;
+    total = lw + 4;
+    lx = x + (w - total) / 2;
+    if (lx < x + 1)
+        lx = x + 1;
+    sgr_move(out, ly, x);
+    fill_cells(out, pressed ? t->accent_bg : t->panel, w);
     sgr_move(out, ly, lx);
-    sgr_bg(out, t->face);
-    sgr_fg(out, t->fg);
+    sgr_bg(out, pressed ? t->accent_bg : t->panel);
+    sgr_fg(out, pressed ? t->selection_fg : t->fg);
     sgr_bold(out);
+    str_puts(out, "[ ");
     draw_text(out, label, strlen(label), lw, false);
+    str_puts(out, " ]");
     sgr_reset(out);
 }
 
@@ -256,20 +236,19 @@ static void draw_caption_button(Str *out, App *a, int x, int y,
 {
     const Theme *t = &a->theme;
     sgr_move(out, y, x);
-    sgr_bg(out, t->face);
-    sgr_fg(out, pressed ? t->shadow : t->light);
-    str_puts(out, "\xe2\x96\x8c");
-    sgr_bg(out, t->face);
-    sgr_fg(out, t->fg);
+    sgr_bg(out, pressed ? t->accent_bg : t->panel);
+    sgr_fg(out, pressed ? t->selection_fg : t->dim);
+    str_putc(out, '[');
+    sgr_fg(out, pressed ? t->selection_fg : t->accent_bg);
+    sgr_bold(out);
     str_puts(out, glyph);
-    sgr_bg(out, t->face);
-    sgr_fg(out, pressed ? t->light : t->shadow);
-    str_puts(out, "\xe2\x96\x90");
+    sgr_fg(out, pressed ? t->selection_fg : t->dim);
+    str_putc(out, ']');
     sgr_reset(out);
 }
 
-/* Draw a Win95 window frame and title bar.  Content starts at y + 2 and
- * spans x + 1 .. x + w - 2. */
+/* Draw a flat tmux-style window frame and title line.  Content starts at
+ * y + 2 and spans x + 1 .. x + w - 2. */
 static void draw_window_frame(App *a, Str *out, int x, int y, int w, int h,
                               const char *title, bool active)
 {
@@ -281,25 +260,19 @@ static void draw_window_frame(App *a, Str *out, int x, int y, int w, int h,
         return;
     for (i = 0; i < h; i++) {
         sgr_move(out, y + i, x);
-        if (i == 0) {
+        sgr_bg(out, t->panel);
+        if (i == 0 || i == h - 1) {
             int j;
-            sgr_bg(out, t->shadow);
-            sgr_fg(out, t->light);
-            for (j = 0; j < w; j++)
-                str_puts(out, "\xe2\x96\x80"); /* white top, dark below */
-        } else if (i == h - 1) {
-            int j;
-            sgr_bg(out, t->face);
-            sgr_fg(out, t->shadow);
-            for (j = 0; j < w; j++)
-                str_puts(out, "\xe2\x96\x84"); /* face top, dark bottom */
+            sgr_fg(out, t->border);
+            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
+            for (j = 0; j < w - 2; j++)
+                str_puts(out, "\xe2\x94\x80");
+            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
         } else {
-            sgr_bg(out, t->face);
-            sgr_fg(out, t->light);
-            str_puts(out, "\xe2\x96\x8c");
+            sgr_fg(out, t->border);
+            str_puts(out, "\xe2\x94\x82");
             if (i == 1) {
-                sgr_bg(out, active ? t->title_bg : t->title_inactive_bg);
-                sgr_fg(out, active ? t->title_fg : t->title_inactive_fg);
+                sgr_fg(out, active ? t->accent_bg : t->dim);
                 if (active)
                     sgr_bold(out);
                 if (tw > w - 4)
@@ -314,11 +287,10 @@ static void draw_window_frame(App *a, Str *out, int x, int y, int w, int h,
                         str_putc(out, ' ');
                 }
             } else {
-                fill_cells(out, t->face, w - 2);
+                fill_cells(out, t->panel, w - 2);
             }
-            sgr_bg(out, t->face);
-            sgr_fg(out, t->shadow);
-            str_puts(out, "\xe2\x96\x90");
+            sgr_fg(out, t->border);
+            str_puts(out, "\xe2\x94\x82");
         }
         sgr_reset(out);
     }
@@ -1203,10 +1175,10 @@ static void draw_title(App *a, Str *out)
             str_printf(&text, " +%d", a->nbuf - i - 1);
     }
     sgr_move(out, 0, 0);
-    fill_cells(out, t->title_bg, a->cols);
+    fill_cells(out, t->panel, a->cols);
     sgr_move(out, 0, 1);
-    sgr_bg(out, t->title_bg);
-    sgr_fg(out, t->title_fg);
+    sgr_bg(out, t->panel);
+    sgr_fg(out, t->fg);
     sgr_bold(out);
     if (maxw > 0)
         draw_text(out, text.data ? text.data : "", text.len, maxw, true);
@@ -1251,11 +1223,19 @@ static void title_cell(Str *out, App *a, const char *text, int width,
                        bool active)
 {
     const Theme *t = &a->theme;
-    sgr_bg(out, active ? t->title_bg : t->title_inactive_bg);
-    sgr_fg(out, active ? t->title_fg : t->title_inactive_fg);
+    int used;
+    if (width <= 0)
+        return;
+    sgr_bg(out, t->panel);
+    sgr_fg(out, active ? t->accent_bg : t->dim);
     if (active)
         sgr_bold(out);
-    draw_text(out, text, strlen(text), width, true);
+    used = draw_text(out, text, strlen(text), width, false);
+    sgr_fg(out, active ? t->accent_bg : t->border);
+    while (used < width) {
+        str_puts(out, "\xe2\x94\x80");
+        used++;
+    }
     sgr_reset(out);
 }
 
@@ -1264,11 +1244,14 @@ static void draw_header(App *a, Str *out)
     char title[256];
     Buffer *b = app_buffer(a);
     int row = a->content_top - 1;
+    bool left_active = a->focus != FOCUS_PROJECT &&
+                       a->focus != FOCUS_CONTEXT;
+    bool right_active = a->focus != FOCUS_OUTLINE;
 
     sgr_move(out, row, 0);
-    title_cell(out, a, " FILE OUTLINE ", a->lw,
+    title_cell(out, a, "  FILE OUTLINE ", a->lw,
                a->focus == FOCUS_OUTLINE);
-    sep_cell(out, a);
+    sep_cell(out, a, left_active);
 
     if (b) {
         snprintf(title, sizeof(title), " %s%s ", b->name,
@@ -1278,7 +1261,7 @@ static void draw_header(App *a, Str *out)
     }
     title_cell(out, a, title, a->cw, a->focus == FOCUS_EDITOR);
     if (a->rw > 0) {
-        sep_cell(out, a);
+        sep_cell(out, a, right_active);
         if (a->view.kind == VIEW_CONTEXT &&
             a->focus == FOCUS_CONTEXT) {
             size_t nodes = 0;
@@ -1373,8 +1356,8 @@ static void draw_hint(App *a, Str *out)
         hint = " F2 outline  Ctrl+F3 call-flow  Ctrl+F4 editor  F3 next  F4 prev  F7 files  F6 format  ^F find  F8 highlight  F10 back  ^F10 fwd  ^F5 compile  F12 def  F1 help ";
 
     sgr_move(out, a->rows - 2, 0);
-    sgr_bg(out, a->theme.face);
-    sgr_fg(out, a->theme.fg);
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, a->theme.dim);
     draw_text(out, hint, strlen(hint), a->cols, true);
     sgr_reset(out);
 }
@@ -1386,7 +1369,7 @@ static void draw_status(App *a, Str *out)
 
     sgr_move(out, row, 0);
     sgr_bg(out, t->status_bg);
-    sgr_fg(out, t->fg);
+    sgr_fg(out, t->title_fg);
 
     if (a->prompt != PROMPT_NONE) {
         const char *label = "";
@@ -1478,7 +1461,7 @@ static void draw_status(App *a, Str *out)
         left_w = a->cols - info_w;
         if (left_w < 0)
             left_w = 0;
-        cell(out, a->status, left_w, t->status_bg, t->fg, true);
+        cell(out, a->status, left_w, t->status_bg, t->title_fg, true);
         cell(out, info, info_w, t->panel_alt, t->fg, false);
     }
 
@@ -1988,21 +1971,20 @@ static void draw_context_menu(App *a, Str *out)
         y = 0;
     for (i = 0; i < h; i++) {
         sgr_move(out, y + i, x);
+        sgr_bg(out, a->theme.panel);
+        sgr_fg(out, a->theme.border);
         if (i == 0 || i == h - 1) {
             int j;
-            sgr_bg(out, i == 0 ? a->theme.shadow : a->theme.face);
-            sgr_fg(out, i == 0 ? a->theme.light : a->theme.shadow);
-            for (j = 0; j < w; j++)
-                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
+            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
+            for (j = 0; j < w - 2; j++)
+                str_puts(out, "\xe2\x94\x80");
+            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
         } else {
             int item = i - 1;
             bool sel = item == a->context_menu_sel;
-            sgr_bg(out, a->theme.face);
-            sgr_fg(out, a->theme.light);
-            str_puts(out, "\xe2\x96\x8c");
-            sgr_bg(out, a->theme.face);
+            str_puts(out, "\xe2\x94\x82");
             str_putc(out, ' ');
-            sgr_bg(out, sel ? a->theme.accent_bg : a->theme.face);
+            sgr_bg(out, sel ? a->theme.accent_bg : a->theme.panel);
             if (enabled[item])
                 sgr_fg(out, sel ? a->theme.selection_fg : a->theme.fg);
             else
@@ -2011,10 +1993,10 @@ static void draw_context_menu(App *a, Str *out)
                 sgr_bold(out);
             draw_text(out, items[item], strlen(items[item]), content, true);
             sgr_reset(out);
-            sgr_bg(out, a->theme.face);
+            sgr_bg(out, a->theme.panel);
+            sgr_fg(out, a->theme.border);
             str_putc(out, ' ');
-            sgr_fg(out, a->theme.shadow);
-            str_puts(out, "\xe2\x96\x90");
+            str_puts(out, "\xe2\x94\x82");
         }
         sgr_reset(out);
     }
@@ -2051,27 +2033,26 @@ static void draw_menu(App *a, Str *out)
     content = boxw - 4;
     for (i = 0; i < boxh; i++) {
         sgr_move(out, 2 + i, x);
+        sgr_bg(out, a->theme.panel);
+        sgr_fg(out, a->theme.border);
         if (i == 0 || i == boxh - 1) {
             int j;
-            sgr_bg(out, i == 0 ? a->theme.shadow : a->theme.face);
-            sgr_fg(out, i == 0 ? a->theme.light : a->theme.shadow);
-            for (j = 0; j < boxw; j++)
-                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
+            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
+            for (j = 0; j < boxw - 2; j++)
+                str_puts(out, "\xe2\x94\x80");
+            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
         } else {
             int idx = i - 1;
             const char *label = app_menu_item_label(group, idx);
             const char *key = app_menu_item_key(group, idx);
             bool selected = idx == a->menu_sel;
-            sgr_bg(out, a->theme.face);
-            sgr_fg(out, a->theme.light);
-            str_puts(out, "\xe2\x96\x8c");
-            sgr_bg(out, a->theme.face);
+            str_puts(out, "\xe2\x94\x82");
             str_putc(out, ' ');
             if (selected) {
                 sgr_bg(out, a->theme.accent_bg);
                 sgr_fg(out, a->theme.selection_fg);
             } else {
-                sgr_bg(out, a->theme.face);
+                sgr_bg(out, a->theme.panel);
                 sgr_fg(out, a->theme.fg);
             }
             draw_text(out, label, strlen(label), content - 9, false);
@@ -2088,10 +2069,10 @@ static void draw_menu(App *a, Str *out)
                     draw_spaces(out, 9 - used);
             }
             sgr_reset(out);
-            sgr_bg(out, a->theme.face);
+            sgr_bg(out, a->theme.panel);
+            sgr_fg(out, a->theme.border);
             str_putc(out, ' ');
-            sgr_fg(out, a->theme.shadow);
-            str_puts(out, "\xe2\x96\x90");
+            str_puts(out, "\xe2\x94\x82");
         }
         sgr_reset(out);
     }
@@ -2179,12 +2160,14 @@ static void draw_completion(App *a, Str *out)
     inner = w - 2;
     for (i = 0; i < h; i++) {
         sgr_move(out, y + i, x);
+        sgr_bg(out, t->panel);
+        sgr_fg(out, t->border);
         if (i == 0 || i == h - 1) {
             int j;
-            sgr_bg(out, i == 0 ? t->shadow : t->face);
-            sgr_fg(out, i == 0 ? t->light : t->shadow);
-            for (j = 0; j < w; j++)
-                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
+            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
+            for (j = 0; j < inner; j++)
+                str_puts(out, "\xe2\x94\x80");
+            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
             sgr_reset(out);
             continue;
         }
@@ -2194,14 +2177,12 @@ static void draw_completion(App *a, Str *out)
             int name_w = a->comp_name_w;
             bool selected = idx >= 0 && (size_t)idx < a->comp_count &&
                             idx == a->comp_sel;
-            sgr_bg(out, t->face);
-            sgr_fg(out, t->light);
-            str_puts(out, "\xe2\x96\x8c");
+            str_puts(out, "\xe2\x94\x82");
             if (selected) {
                 sgr_bg(out, t->accent_bg);
                 sgr_fg(out, t->selection_fg);
             } else {
-                sgr_bg(out, t->face);
+                sgr_bg(out, t->panel);
                 sgr_fg(out, t->fg);
             }
             str_putc(out, ' ');
@@ -2228,9 +2209,9 @@ static void draw_completion(App *a, Str *out)
             }
             str_putc(out, ' ');
             sgr_reset(out);
-            sgr_bg(out, t->face);
-            sgr_fg(out, t->shadow);
-            str_puts(out, "\xe2\x96\x90");
+            sgr_bg(out, t->panel);
+            sgr_fg(out, t->border);
+            str_puts(out, "\xe2\x94\x82");
             sgr_reset(out);
         }
     }
@@ -2295,7 +2276,11 @@ static void draw_help(App *a, Str *out)
 
     draw_window_frame(a, out, x, y, boxw, boxh, "SI-C HELP", true);
     sgr_move(out, y + 2, x + 1);
-    fill_cells(out, a->theme.shadow, boxw - 2);
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, a->theme.border);
+    for (c = 0; c < boxw - 2; c++)
+        str_puts(out, "\xe2\x94\x80");
+    sgr_reset(out);
     for (r = 0; r < SI_HELP_ROWS; r++) {
         sgr_move(out, y + 3 + r, x + 1);
         for (c = 0; c < SI_HELP_COLS; c++) {
@@ -2354,15 +2339,14 @@ static void draw_divider(App *a, Str *out, int width, const char *label,
     int i;
     if (used > width)
         used = width;
-    sgr_bg(out, focused ? t->title_bg : t->face);
-    sgr_fg(out, focused ? t->title_fg : t->fg);
+    sgr_bg(out, t->panel);
+    sgr_fg(out, focused ? t->accent_bg : t->dim);
     if (focused)
         sgr_bold(out);
     draw_text(out, label, strlen(label), used, false);
-    sgr_bg(out, t->shadow);
-    sgr_fg(out, t->light);
+    sgr_fg(out, focused ? t->accent_bg : t->border);
     for (i = used; i < width; i++)
-        str_puts(out, "\xe2\x96\x84"); /* top half shadow, lower half light */
+        str_puts(out, "\xe2\x94\x80");
     sgr_reset(out);
 }
 
@@ -2476,13 +2460,18 @@ static void draw_content(App *a, Str *out)
     Buffer *b = app_buffer(a);
     char dlabel[160];
 
+    bool left_active = a->focus != FOCUS_PROJECT &&
+                       a->focus != FOCUS_CONTEXT;
+    bool right_active = a->focus != FOCUS_OUTLINE;
+
     for (row = 0; row < a->content_height; row++) {
         sgr_move(out, a->content_top + row, 0);
         if (a->lw > 0) {
             draw_outline_row(a, out, row);
-            sep_cell(out, a);
+            sep_cell(out, a, left_active);
         } else {
-            /* Maximized editor starts after the left window frame. */
+            /* Maximized editor keeps a tmux-style left border. */
+            sep_cell(out, a, true);
             sgr_move(out, a->content_top + row, 1);
         }
 
@@ -2499,13 +2488,15 @@ static void draw_content(App *a, Str *out)
                          a->info_word, a->info_where);
             else
                 snprintf(dlabel, sizeof(dlabel), " \xe2\x86\x95 SYMBOL INFO ");
-            draw_divider(a, out, a->cw, dlabel, a->focus == FOCUS_INFO);
+            draw_divider(a, out, a->cw, dlabel,
+                         a->focus == FOCUS_EDITOR ||
+                         a->focus == FOCUS_INFO);
         } else {
             draw_info(a, out, row - a->top_h - 1);
         }
 
         if (a->rw > 0) {
-            sep_cell(out, a);
+            sep_cell(out, a, right_active);
             if (a->view.kind == VIEW_CONTEXT &&
                 a->focus == FOCUS_CONTEXT && a->rw >= 16) {
                 /* Expanded graph paints this whole column below. */
@@ -2521,6 +2512,7 @@ static void draw_content(App *a, Str *out)
                 else
                     snprintf(dlabel, sizeof(dlabel), " \xe2\x86\x95 CALL FLOW ");
                 draw_divider(a, out, a->rw, dlabel,
+                             a->focus == FOCUS_PROJECT ||
                              a->focus == FOCUS_CONTEXT);
             } else if (a->view.kind == VIEW_CONTEXT && a->rw >= 16) {
                 /* The graph renderer paints the whole pane below. */
@@ -2589,39 +2581,27 @@ static void draw_content(App *a, Str *out)
     }
 }
 
-static void draw_content_frame(App *a, Str *out)
+static void draw_outer_borders(App *a, Str *out)
 {
     const Theme *t = &a->theme;
-    int top_hi = a->content_top - 3;
-    int top_face = a->content_top - 2;
-    int bottom_face = a->content_top + a->content_height;
-    int bottom_shadow = bottom_face + 1;
     int row;
+    bool left_active = a->maximized || a->focus == FOCUS_OUTLINE;
+    bool right_active = a->maximized ||
+                        a->focus == FOCUS_PROJECT ||
+                        a->focus == FOCUS_CONTEXT;
 
-    if (a->too_small || a->cols < 4)
+    if (a->too_small)
         return;
-    /* Two-row raised top frame: a full white highlight row over a
-     * full gray face row. */
-    sgr_move(out, top_hi, 0);
-    fill_cells(out, t->light, a->cols);
-    sgr_move(out, top_face, 0);
-    fill_cells(out, t->face, a->cols);
-    /* Two-row bottom frame: gray face over a full dark shadow row. */
-    sgr_move(out, bottom_face, 0);
-    fill_cells(out, t->face, a->cols);
-    sgr_move(out, bottom_shadow, 0);
-    fill_cells(out, t->shadow, a->cols);
-    sgr_reset(out);
-    /* Left/right window edges across the title and client rows. */
-    for (row = a->content_top - 1; row < bottom_face; row++) {
+    for (row = a->content_top - 1;
+         row < a->content_top + a->content_height; row++) {
         sgr_move(out, row, 0);
-        sgr_bg(out, t->face);
-        sgr_fg(out, t->light);
-        str_puts(out, "\xe2\x96\x8c"); /* left half block */
+        sgr_bg(out, t->panel);
+        sgr_fg(out, left_active ? t->accent_bg : t->dim);
+        str_puts(out, "\xe2\x94\x82");
         sgr_move(out, row, a->cols - 1);
-        sgr_bg(out, t->face);
-        sgr_fg(out, t->shadow);
-        str_puts(out, "\xe2\x96\x90"); /* right half block */
+        sgr_bg(out, t->panel);
+        sgr_fg(out, right_active ? t->accent_bg : t->dim);
+        str_puts(out, "\xe2\x94\x82");
     }
     sgr_reset(out);
 }
@@ -2824,7 +2804,7 @@ static void draw_compile(App *a, Str *out)
                  a->compile_status[0] ? a->compile_status : "FAILED");
         used = utf8_text_width(tag, strlen(tag));
         sgr_move(out, y + 1, x + boxw - 2 - used - 1);
-        sgr_bg(out, t->title_bg);
+        sgr_bg(out, t->panel);
         sgr_fg(out, compile_status_color(a));
         sgr_bold(out);
         draw_text(out, tag, strlen(tag), used, false);
@@ -2893,7 +2873,7 @@ void app_render(App *a)
         draw_menubar(a, &out);
         draw_header(a, &out);
         draw_content(a, &out);
-        draw_content_frame(a, &out);
+        draw_outer_borders(a, &out);
         draw_hint(a, &out);
         draw_status(a, &out);
         if (a->comp_active)

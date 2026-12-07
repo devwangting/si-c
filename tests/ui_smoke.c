@@ -115,10 +115,10 @@ int main(int argc, char **argv)
     app_use_theme(&a, "win95");
     app_layout(&a);
     check(a.rows >= 20 && a.cols >= 80, "fallback terminal size");
-    check(a.content_top == 5,
-          "content starts below the two-row window frame and pane titles");
-    check(a.content_height == a.rows - 9,
-          "win95 layout keeps the frame, hint, and status rows");
+    check(a.content_top == 3,
+          "content starts below the title, menu, and pane title rows");
+    check(a.content_height == a.rows - 5,
+          "tmux layout keeps the hint and status rows");
 
     fi = project_find_file_by_rel(&a.project, "main.c");
     check(fi >= 0, "main.c in project");
