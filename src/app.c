@@ -73,14 +73,15 @@ static void app_schedule_relations(App *a)
 /* Theme / layout                                                      */
 /* ------------------------------------------------------------------ */
 
-static Theme make_theme(bool light)
+static Theme make_theme(const char *name)
 {
     Theme t;
     memset(&t, 0, sizeof(t));
     t.colors = 256;
-    if (light) {
+    if (name && str_ieq(name, "light")) {
         t.name = "light";
         t.bg = 255;
+        t.face = 254;
         t.panel = 254;
         t.panel_alt = 253;
         t.current = 252;
@@ -90,6 +91,12 @@ static Theme make_theme(bool light)
         t.fg = 235;
         t.dim = 243;
         t.selection_fg = 16;
+        t.light = 255;
+        t.shadow = 246;
+        t.title_bg = 25;
+        t.title_fg = 255;
+        t.title_inactive_bg = 254;
+        t.title_inactive_fg = 243;
         t.syn[HL_NORMAL] = 235;
         t.syn[HL_COMMENT] = 245;
         t.syn[HL_STRING] = 130;
@@ -101,9 +108,10 @@ static Theme make_theme(bool light)
         t.syn[HL_OP] = 240;
         t.syn[HL_GLOBAL] = 160;
         t.syn[HL_LOCAL] = 24;
-    } else {
+    } else if (name && str_ieq(name, "dark")) {
         t.name = "dark";
         t.bg = 234;
+        t.face = 235;
         t.panel = 235;
         t.panel_alt = 236;
         t.current = 237;
@@ -113,6 +121,12 @@ static Theme make_theme(bool light)
         t.fg = 252;
         t.dim = 244;
         t.selection_fg = 255;
+        t.light = 245;
+        t.shadow = 232;
+        t.title_bg = 24;
+        t.title_fg = 255;
+        t.title_inactive_bg = 235;
+        t.title_inactive_fg = 244;
         t.syn[HL_NORMAL] = 252;
         t.syn[HL_COMMENT] = 244;
         t.syn[HL_STRING] = 221;
@@ -124,6 +138,36 @@ static Theme make_theme(bool light)
         t.syn[HL_OP] = 250;
         t.syn[HL_GLOBAL] = 196;
         t.syn[HL_LOCAL] = 117;
+    } else {
+        t.name = "win95";
+        t.bg = 250;
+        t.face = 250;
+        t.panel = 255;
+        t.panel_alt = 254;
+        t.current = 254;
+        t.status_bg = 250;
+        t.accent_bg = 18;
+        t.border = 240;
+        t.fg = 16;
+        t.dim = 240;
+        t.selection_fg = 255;
+        t.light = 255;
+        t.shadow = 240;
+        t.title_bg = 18;
+        t.title_fg = 255;
+        t.title_inactive_bg = 250;
+        t.title_inactive_fg = 240;
+        t.syn[HL_NORMAL] = 16;
+        t.syn[HL_COMMENT] = 28;
+        t.syn[HL_STRING] = 124;
+        t.syn[HL_NUMBER] = 20;
+        t.syn[HL_KEYWORD] = 18;
+        t.syn[HL_TYPE] = 22;
+        t.syn[HL_PREPROC] = 90;
+        t.syn[HL_FUNC] = 17;
+        t.syn[HL_OP] = 240;
+        t.syn[HL_GLOBAL] = 124;
+        t.syn[HL_LOCAL] = 24;
     }
     return t;
 }
@@ -171,8 +215,8 @@ void app_layout(App *a)
 
     a->too_small = a->rows < 12 || a->cols < 60;
     if (a->too_small) {
-        a->content_top = 2;
-        a->content_height = SI_MAX(1, a->rows - 4);
+        a->content_top = 5;
+        a->content_height = SI_MAX(1, a->rows - 9);
         a->lw = a->cols / 3;
         a->rw = 0;
         a->cw = SI_MAX(1, a->cols - a->lw - 1);
@@ -185,6 +229,28 @@ void app_layout(App *a)
         a->ed_h = a->content_height;
         a->ed_w = SI_MAX(1, a->cw - 6);
         a->gutter_w = 3;
+        return;
+    }
+
+    if (a->maximized) {
+        Buffer *b = app_buffer(a);
+        int lines = b ? (int)buf_line_count(b) : 0;
+        a->gutter_w = SI_MAX(3, digits_for(lines));
+        if (a->gutter_w > 6)
+            a->gutter_w = 6;
+        a->lw = 0;
+        a->rw = 0;
+        a->cw = SI_MAX(1, a->cols - 2);
+        a->content_top = 5;
+        a->content_height = SI_MAX(1, a->rows - 9);
+        a->top_h = a->content_height;
+        a->bottom_h = 0;
+        a->right_top_h = a->content_height;
+        a->right_bottom_h = 0;
+        a->split_row = a->content_top + a->top_h;
+        a->right_split_row = a->split_row;
+        a->ed_h = a->top_h;
+        a->ed_w = SI_MAX(1, a->cw - a->gutter_w - 3);
         return;
     }
 
@@ -231,8 +297,8 @@ void app_layout(App *a)
     a->gutter_w = SI_MAX(3, digits_for(available));
     if (a->gutter_w > 6)
         a->gutter_w = 6;
-    a->content_top = 2;
-    a->content_height = SI_MAX(1, a->rows - 4);
+    a->content_top = 5;
+    a->content_height = SI_MAX(1, a->rows - 9);
     usable_h = a->content_height - 1; /* one divider row per column */
     if (usable_h < 4)
         usable_h = SI_MAX(1, a->content_height);
@@ -268,6 +334,34 @@ void app_set_status(App *a, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(a->status, sizeof(a->status), fmt, ap);
     va_end(ap);
+}
+
+static void app_press_clear(App *a)
+{
+    a->press_kind = PRESS_NONE;
+    a->press_arg = 0;
+    a->press_arg2 = 0;
+    a->press_inside = false;
+}
+
+static void app_toggle_minimize(App *a)
+{
+    app_press_clear(a);
+    app_completion_close(a);
+    a->minimized = true;
+    app_set_status(a,
+        "Window minimized - click or press any key to restore");
+}
+
+static void app_toggle_maximize(App *a)
+{
+    a->maximized = !a->maximized;
+    a->minimized = false;
+    a->focus = FOCUS_EDITOR;
+    app_layout(a);
+    app_set_status(a, a->maximized
+                          ? "Editor maximized - click restore to show panes"
+                          : "Window restored");
 }
 
 /* ------------------------------------------------------------------ */
@@ -4750,6 +4844,11 @@ static void sync_outline_to_cursor(App *a)
 
 static void focus_outline(App *a)
 {
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to use the outline");
+        return;
+    }
     a->focus = FOCUS_OUTLINE;
     sync_outline_to_cursor(a);
     outline_selection_fix(a);
@@ -4759,6 +4858,11 @@ static void focus_outline(App *a)
 static void focus_project(App *a)
 {
     int fi;
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to use the file list");
+        return;
+    }
     if (a->rw == 0) {
         app_set_status(a, "Terminal too narrow for the project pane");
         return;
@@ -4773,6 +4877,11 @@ static void focus_project(App *a)
 
 static void focus_context(App *a)
 {
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to use CALL FLOW");
+        return;
+    }
     if (a->rw == 0) {
         app_set_status(a, "Terminal too narrow for the call-flow pane");
         return;
@@ -4786,12 +4895,22 @@ static void focus_context(App *a)
 
 static void focus_info(App *a)
 {
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to use SYMBOL INFO");
+        return;
+    }
     a->focus = FOCUS_INFO;
     app_set_status(a, "Symbol info: click a variable or function to inspect");
 }
 
 static void app_focus_next(App *a)
 {
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to switch panes");
+        return;
+    }
     switch (a->focus) {
     case FOCUS_OUTLINE:
         a->focus = FOCUS_EDITOR;
@@ -4814,6 +4933,11 @@ static void app_focus_next(App *a)
 
 static void app_focus_prev(App *a)
 {
+    if (a->maximized) {
+        a->focus = FOCUS_EDITOR;
+        app_set_status(a, "Editor maximized - restore to switch panes");
+        return;
+    }
     switch (a->focus) {
     case FOCUS_OUTLINE:
         a->focus = a->rw > 0 ? FOCUS_CONTEXT : FOCUS_INFO;
@@ -5731,6 +5855,7 @@ static void prompt_set(App *a, const char *text)
 static void app_prompt_begin(App *a, PromptKind kind, const char *initial)
 {
     app_completion_close(a);
+    app_press_clear(a);
     a->prompt_prev_focus = a->focus;
     a->prompt = kind;
     prompt_set(a, initial);
@@ -5907,46 +6032,222 @@ static void app_prompt_execute(App *a)
     }
 }
 
+bool app_prompt_button_rect(App *a, int index, int *x, int *y, int *w,
+                            int *h)
+{
+    int widths[3];
+    int total;
+    int boxw;
+    int boxh;
+    int bx;
+    int by;
+    int sx;
+    int px;
+
+    if (a->prompt == PROMPT_FORMAT) {
+        boxw = SI_MIN(64, a->cols - 4);
+        boxh = 10;
+        if (boxw < 40 || boxh >= a->rows)
+            return false;
+        bx = (a->cols - boxw) / 2;
+        by = (a->rows - boxh) / 2;
+        if (boxw >= 58) {
+            widths[0] = 18;
+            widths[1] = 15;
+            widths[2] = 12;
+        } else {
+            widths[0] = 12;
+            widths[1] = 8;
+            widths[2] = 12;
+        }
+        total = widths[0] + 2 + widths[1] + 2 + widths[2];
+        sx = bx + (boxw - total) / 2;
+        if (sx < bx + 1)
+            sx = bx + 1;
+        px = sx + (index > 0 ? widths[0] + 2 : 0) +
+             (index > 1 ? widths[1] + 2 : 0);
+        if (index < 0 || index > 2)
+            return false;
+        *x = px;
+        *y = by + 4;
+        *w = widths[index];
+        *h = 3;
+        return true;
+    }
+    if (a->prompt == PROMPT_QUIT) {
+        boxw = SI_MIN(70, a->cols - 4);
+        boxh = 12;
+        if (boxw < 44 || boxh >= a->rows)
+            return false;
+        bx = (a->cols - boxw) / 2;
+        by = (a->rows - boxh) / 2;
+        widths[0] = 12;
+        widths[1] = 11;
+        widths[2] = 10;
+        total = widths[0] + 2 + widths[1] + 2 + widths[2];
+        sx = bx + (boxw - total) / 2;
+        if (sx < bx + 1)
+            sx = bx + 1;
+        px = sx + (index > 0 ? widths[0] + 2 : 0) +
+             (index > 1 ? widths[1] + 2 : 0);
+        if (index < 0 || index > 2)
+            return false;
+        *x = px;
+        *y = by + 5;
+        *w = widths[index];
+        *h = 3;
+        return true;
+    }
+    return false;
+}
+
+const char *app_prompt_button_label(App *a, int index)
+{
+    if (a->prompt == PROMPT_FORMAT) {
+        bool full = SI_MIN(64, a->cols - 4) >= 58;
+        if (index == 0)
+            return full ? "Current File" : "Current";
+        if (index == 1)
+            return full ? "All Files" : "All";
+        if (index == 2)
+            return "Cancel";
+    }
+    if (a->prompt == PROMPT_QUIT) {
+        if (index == 0)
+            return "Save All";
+        if (index == 1)
+            return "Discard";
+        if (index == 2)
+            return "Cancel";
+    }
+    return "";
+}
+
+static void app_prompt_quit_choose(App *a, int choice)
+{
+    app_press_clear(a);
+    if (choice == 0) {
+        if (save_all(a)) {
+            a->prompt = PROMPT_NONE;
+            a->quit = true;
+        } else {
+            a->prompt = PROMPT_NONE;
+        }
+    } else if (choice == 1) {
+        a->prompt = PROMPT_NONE;
+        a->quit = true;
+    } else {
+        a->prompt = PROMPT_NONE;
+        app_set_status(a, "Quit cancelled");
+    }
+}
+
+static void app_prompt_format_choose(App *a, int choice)
+{
+    app_press_clear(a);
+    a->prompt = PROMPT_NONE;
+    if (choice == 1) {
+        a->focus = FOCUS_EDITOR;
+        format_all_project_files(a);
+    } else if (choice == 0) {
+        a->focus = FOCUS_EDITOR;
+        format_current_buffer(a);
+    } else {
+        a->focus = a->prompt_prev_focus;
+        app_set_status(a, "Format cancelled");
+    }
+}
+
+static int app_prompt_button_hit(App *a, int mx, int my)
+{
+    int i;
+    int x;
+    int y;
+    int w;
+    int h;
+    for (i = 0; i < 3; i++) {
+        if (!app_prompt_button_rect(a, i, &x, &y, &w, &h))
+            continue;
+        if (mx >= x && mx < x + w && my >= y && my < y + h)
+            return i;
+    }
+    return -1;
+}
+
+static bool app_prompt_mouse(App *a, KeyEvent *ev)
+{
+    int mx = ev->mouse_x;
+    int my = ev->mouse_y;
+    int hit;
+
+    if (ev->mouse_button & 32) { /* motion with a button held */
+        if (a->press_kind == PRESS_PROMPT_BUTTON)
+            a->press_inside = app_prompt_button_hit(a, mx, my) ==
+                              a->press_arg;
+        return true;
+    }
+    if (ev->mouse_button == 64 || ev->mouse_button == 65)
+        return true;
+    if (ev->mouse_release) {
+        if (a->press_kind == PRESS_PROMPT_BUTTON) {
+            hit = app_prompt_button_hit(a, mx, my);
+            if (hit == a->press_arg) {
+                if (a->prompt == PROMPT_QUIT)
+                    app_prompt_quit_choose(a, hit);
+                else
+                    app_prompt_format_choose(a, hit);
+            } else {
+                app_press_clear(a);
+            }
+        }
+        return true;
+    }
+    if (ev->mouse_button != 0)
+        return false;
+    hit = app_prompt_button_hit(a, mx, my);
+    app_press_clear(a);
+    if (hit >= 0) {
+        a->press_kind = PRESS_PROMPT_BUTTON;
+        a->press_arg = hit;
+        a->press_x = mx;
+        a->press_y = my;
+        a->press_inside = true;
+    }
+    return true;
+}
+
 static void app_prompt_handle(App *a, KeyEvent *ev)
 {
     bool changed = false;
 
+    if (ev->code == KEY_MOUSE) {
+        app_prompt_mouse(a, ev);
+        return;
+    }
+    app_press_clear(a);
+
     if (a->prompt == PROMPT_QUIT) {
         int ch = ev->code == KEY_CHAR && ev->len > 0 ? ev->text[0] : ev->code;
-        if (ch == 'y' || ch == 'Y') {
-            if (save_all(a)) {
-                a->prompt = PROMPT_NONE;
-                a->quit = true;
-            } else {
-                a->prompt = PROMPT_NONE;
-            }
-        } else if (ch == 'n' || ch == 'N') {
-            a->prompt = PROMPT_NONE;
-            a->quit = true;
-        } else if (ch == 'c' || ch == 'C' || ev->code == KEY_ESC) {
-            a->prompt = PROMPT_NONE;
-            app_set_status(a, "Quit cancelled");
-        }
+        if (ch == 'y' || ch == 'Y')
+            app_prompt_quit_choose(a, 0);
+        else if (ch == 'n' || ch == 'N')
+            app_prompt_quit_choose(a, 1);
+        else if (ch == 'c' || ch == 'C' || ev->code == KEY_ESC)
+            app_prompt_quit_choose(a, 2);
         return;
     }
     if (a->prompt == PROMPT_FORMAT) {
         int ch = ev->code == KEY_CHAR && ev->len > 0 ? ev->text[0]
                                                       : ev->code;
-        a->prompt = PROMPT_NONE;
-        if (ev->code == KEY_ESC) {
-            a->focus = FOCUS_EDITOR;
-            app_set_status(a, "Format cancelled");
-        } else if (ch == 'a' || ch == 'A') {
-            a->focus = FOCUS_EDITOR;
-            format_all_project_files(a);
-        } else if (ch == 'c' || ch == 'C' || ch == 'f' || ch == 'F' ||
-                   ev->code == KEY_ENTER) {
-            a->focus = FOCUS_EDITOR;
-            format_current_buffer(a);
-        } else {
-            a->focus = a->prompt_prev_focus;
-            app_set_status(a, "Format cancelled");
-        }
+        if (ev->code == KEY_ESC)
+            app_prompt_format_choose(a, 2);
+        else if (ch == 'a' || ch == 'A')
+            app_prompt_format_choose(a, 1);
+        else if (ch == 'c' || ch == 'C' || ch == 'f' || ch == 'F' ||
+                 ev->code == KEY_ENTER)
+            app_prompt_format_choose(a, 0);
+        else
+            app_prompt_format_choose(a, 2);
         return;
     }
     if (ev->code == KEY_ESC) {
@@ -6533,40 +6834,102 @@ static int app_menu_action(int group, int index)
     return menu_group_actions[group][index];
 }
 
+static int app_menu_item_at(App *a, int mx, int my, int *group)
+{
+    int xs[APP_MENU_GROUPS];
+    int ws[APP_MENU_GROUPS];
+    int w;
+    int x;
+    if (!a->menu_active)
+        return -1;
+    app_menu_tab_layout(a, xs, ws);
+    w = SI_MIN(app_menu_group_width(a->menu_group), a->cols - 2);
+    x = xs[a->menu_group];
+    if (x + w > a->cols - 1)
+        x = a->cols - 1 - w;
+    if (x < 0)
+        x = 0;
+    if (group)
+        *group = a->menu_group;
+    if (mx >= x && mx < x + w && my >= 3 &&
+        my < 3 + app_menu_group_size(a->menu_group))
+        return my - 3;
+    return -1;
+}
+
 static void app_menu_handle(App *a, KeyEvent *ev)
 {
     if (ev->code == KEY_MOUSE) {
         int mx = ev->mouse_x;
         int my = ev->mouse_y;
         int group;
-        int xs[APP_MENU_GROUPS];
-        int ws[APP_MENU_GROUPS];
-        int x;
-        int w;
-        if (ev->mouse_button != 0 || ev->mouse_release)
-            return;
-        group = app_menu_group_at(a, mx);
-        if (my == 0 && group >= 0) {
-            app_menu_open_group(a, group);
+        int item;
+        if (ev->mouse_button & 32) { /* motion with a button held */
+            if (a->press_kind == PRESS_MENU_TAB) {
+                group = app_menu_group_at(a, mx);
+                a->press_inside = my == 1 && group == a->press_arg;
+            } else if (a->press_kind == PRESS_MENU_ITEM) {
+                item = app_menu_item_at(a, mx, my, &group);
+                a->press_inside = item == a->press_arg2 &&
+                                  group == a->press_arg;
+            }
             return;
         }
-        app_menu_tab_layout(a, xs, ws);
-        w = SI_MIN(app_menu_group_width(a->menu_group), a->cols - 2);
-        x = xs[a->menu_group];
-        if (x + w > a->cols - 1)
-            x = a->cols - 1 - w;
-        if (x < 0)
-            x = 0;
-        if (mx >= x && mx < x + w &&
-            my >= 2 && my < 2 + app_menu_group_size(a->menu_group)) {
-            a->menu_sel = my - 2;
-            app_menu_execute(a,
-                             app_menu_action(a->menu_group, a->menu_sel));
-        } else {
+        if (ev->mouse_button == 64 || ev->mouse_button == 65)
+            return;
+        if (ev->mouse_release) {
+            if (a->press_kind == PRESS_MENU_TAB) {
+                group = app_menu_group_at(a, mx);
+                if (my == 1 && group == a->press_arg)
+                    app_menu_open_group(a, group);
+                app_press_clear(a);
+                return;
+            }
+            if (a->press_kind == PRESS_MENU_ITEM) {
+                item = app_menu_item_at(a, mx, my, &group);
+                if (item == a->press_arg2 && group == a->press_arg) {
+                    a->menu_sel = item;
+                    app_press_clear(a);
+                    app_menu_execute(a,
+                        app_menu_action(group, item));
+                } else {
+                    app_press_clear(a);
+                }
+                return;
+            }
+            return;
+        }
+        if (ev->mouse_button != 0) {
             app_menu_close(a);
+            app_press_clear(a);
+            return;
         }
+        group = app_menu_group_at(a, mx);
+        if (my == 1 && group >= 0) {
+            app_menu_open_group(a, group);
+            a->press_kind = PRESS_MENU_TAB;
+            a->press_arg = group;
+            a->press_x = mx;
+            a->press_y = my;
+            a->press_inside = true;
+            return;
+        }
+        item = app_menu_item_at(a, mx, my, &group);
+        if (item >= 0) {
+            a->press_kind = PRESS_MENU_ITEM;
+            a->press_arg = group;
+            a->press_arg2 = item;
+            a->press_x = mx;
+            a->press_y = my;
+            a->press_inside = true;
+            a->menu_sel = item;
+            return;
+        }
+        app_menu_close(a);
+        app_press_clear(a);
         return;
     }
+    app_press_clear(a);
     if (ev->code == KEY_ESC) {
         app_menu_close(a);
         return;
@@ -7088,6 +7451,7 @@ static void app_context_menu_close(App *a)
 
 static void app_context_menu_open(App *a, int x, int y)
 {
+    app_press_clear(a);
     a->context_menu_active = true;
     a->context_menu_x = x;
     a->context_menu_y = y;
@@ -7122,7 +7486,7 @@ static int app_splitter_at(App *a, int x, int y)
     int row = y - a->content_top;
     int center_x = a->lw + 1;
     int right_x = a->lw + 1 + a->cw;
-    if (row < 0 || row >= a->content_height)
+    if (a->maximized || row < 0 || row >= a->content_height)
         return 0;
     if (x >= center_x && x < right_x &&
         y >= a->split_row - 1 && y <= a->split_row)
@@ -7170,6 +7534,22 @@ static void app_set_hover(App *a, int mode, int x, int y)
     }
 }
 
+static int app_title_button_at(App *a, int x, int y)
+{
+    int bx = a->cols - 12;
+    if (bx < 1)
+        bx = 1;
+    if (y != 0)
+        return -1;
+    if (x >= bx && x < bx + 3)
+        return 0;
+    if (x >= bx + 4 && x < bx + 7)
+        return 1;
+    if (x >= bx + 8 && x < bx + 11)
+        return 2;
+    return -1;
+}
+
 static void app_handle_mouse(App *a, KeyEvent *ev)
 {
     int row;
@@ -7187,6 +7567,7 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
         return;
     x = ev->mouse_x;
     y = ev->mouse_y;
+    button = ev->mouse_button;
     if (a->context_menu_active) {
         int mx = a->context_menu_x;
         int my = a->context_menu_y;
@@ -7200,28 +7581,101 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
             my = a->rows - 5;
         if (my < 0)
             my = 0;
-        if (ev->mouse_button == 0 && !ev->mouse_release) {
-            menu_row = y - my - 1;
+        menu_row = y - my - 1;
+        if (ev->mouse_button & 32) {
+            if (a->press_kind == PRESS_CONTEXT_ITEM)
+                a->press_inside = x >= mx && x < mx + 24 &&
+                                  menu_row == a->press_arg;
+            return;
+        }
+        if (ev->mouse_release) {
+            if (a->press_kind == PRESS_CONTEXT_ITEM) {
+                if (x >= mx && x < mx + 24 && menu_row >= 0 &&
+                    menu_row < rows && menu_row == a->press_arg) {
+                    a->context_menu_sel = menu_row;
+                    app_context_menu_execute(a);
+                }
+                app_press_clear(a);
+            }
+            return;
+        }
+        if (ev->mouse_button == 0) {
             if (x >= mx && x < mx + 24 && menu_row >= 0 &&
                 menu_row < rows) {
                 a->context_menu_sel = menu_row;
-                app_context_menu_execute(a);
+                a->press_kind = PRESS_CONTEXT_ITEM;
+                a->press_arg = menu_row;
+                a->press_x = x;
+                a->press_y = y;
+                a->press_inside = true;
             } else {
                 app_context_menu_close(a);
             }
-        } else if (ev->mouse_button == 2 && !ev->mouse_release) {
+        } else if (ev->mouse_button == 2) {
             app_context_menu_close(a);
         }
         return;
     }
 
-    if (ev->mouse_button == 0 && !ev->mouse_release && y == 0) {
-        int group = app_menu_group_at(a, x);
-        if (group >= 0)
-            app_menu_open_group(a, group);
-        return;
+    if (a->press_kind == PRESS_TITLE_BUTTON) {
+        if (ev->mouse_button & 32) {
+            a->press_inside =
+                app_title_button_at(a, x, y) == a->press_arg;
+            return;
+        }
+        if (ev->mouse_release) {
+            int hit = app_title_button_at(a, x, y);
+            if (hit == a->press_arg) {
+                if (hit == 2)
+                    app_request_quit(a);
+                else if (hit == 0)
+                    app_toggle_minimize(a);
+                else
+                    app_toggle_maximize(a);
+            }
+            app_press_clear(a);
+            return;
+        }
+    }
+    if (a->press_kind == PRESS_MENU_TAB) {
+        int group;
+        if (ev->mouse_button & 32) {
+            group = app_menu_group_at(a, x);
+            a->press_inside = y == 1 && group == a->press_arg;
+            return;
+        }
+        if (ev->mouse_release) {
+            group = app_menu_group_at(a, x);
+            if (y == 1 && group == a->press_arg)
+                app_menu_open_group(a, group);
+            app_press_clear(a);
+            return;
+        }
+    }
+    if (ev->mouse_button == 0 && !ev->mouse_release) {
+        int tb = app_title_button_at(a, x, y);
+        if (tb >= 0) {
+            a->press_kind = PRESS_TITLE_BUTTON;
+            a->press_arg = tb;
+            a->press_x = x;
+            a->press_y = y;
+            a->press_inside = true;
+            return;
+        }
+        if (y == 1) {
+            int group = app_menu_group_at(a, x);
+            if (group >= 0) {
+                a->press_kind = PRESS_MENU_TAB;
+                a->press_arg = group;
+                a->press_x = x;
+                a->press_y = y;
+                a->press_inside = true;
+                return;
+            }
+        }
     }
     if (ev->mouse_release) {
+        app_press_clear(a);
         if (a->drag_mode) {
             a->drag_mode = 0;
             return;
@@ -7492,6 +7946,18 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
 
 static void app_handle_key(App *a, KeyEvent *ev)
 {
+    if (a->minimized) {
+        if (ev->code != KEY_MOUSE ||
+            (ev->mouse_button == 0 && !ev->mouse_release)) {
+            a->minimized = false;
+            app_press_clear(a);
+            app_layout(a);
+            app_set_status(a, "Window restored");
+        }
+        return;
+    }
+    if (ev->code != KEY_MOUSE)
+        app_press_clear(a);
     if (a->compile_active) {
         app_compile_handle_key(a, ev);
         return;
@@ -7801,8 +8267,21 @@ static void app_handle_key(App *a, KeyEvent *ev)
 
 void app_use_theme(App *a, const char *name)
 {
-    a->theme = make_theme(name && str_ieq(name, "light"));
+    a->theme = make_theme(name);
     a->theme.colors = term_color_mode();
+    if (a->theme.colors < 256 && strcmp(a->theme.name, "win95") == 0) {
+        /* In the 16-color palette 250 maps to bright white, which would
+         * erase the difference between the window face and the client. */
+        a->theme.bg = 248;
+        a->theme.face = 248;
+        a->theme.status_bg = 248;
+        a->theme.title_inactive_bg = 248;
+        a->theme.current = 248;
+        a->theme.dim = 8;
+        a->theme.border = 8;
+        a->theme.shadow = 8;
+        a->theme.title_inactive_fg = 8;
+    }
 }
 
 void app_handle_key_event(App *a, int code, const char *text)

@@ -104,9 +104,21 @@ int main(int argc, char **argv)
     a.active = -1;
     a.prompt = PROMPT_NONE;
     a.focus = FOCUS_EDITOR;
+    app_use_theme(&a, NULL);
+    check(strcmp(a.theme.name, "win95") == 0, "win95 is the default theme");
     app_use_theme(&a, "dark");
+    check(strcmp(a.theme.name, "dark") == 0, "dark theme remains available");
+    app_render(&a);
+    app_use_theme(&a, "light");
+    check(strcmp(a.theme.name, "light") == 0, "light theme remains available");
+    app_render(&a);
+    app_use_theme(&a, "win95");
     app_layout(&a);
     check(a.rows >= 20 && a.cols >= 80, "fallback terminal size");
+    check(a.content_top == 5,
+          "content starts below the two-row window frame and pane titles");
+    check(a.content_height == a.rows - 9,
+          "win95 layout keeps the frame, hint, and status rows");
 
     fi = project_find_file_by_rel(&a.project, "main.c");
     check(fi >= 0, "main.c in project");
@@ -337,30 +349,36 @@ int main(int argc, char **argv)
     }
 
     /* Select "    P" on line 18 by dragging in the editor. */
+    int select_y = 0;
     {
         int text_x;
-        int line_y;
-        b->scroll_line = 0;
         b->scroll_col = 0;
-        buf_set_cursor(b, 0);
+        buf_set_cursor(b, (int)buf_line_start(b, 17));
         app_ensure_visible(&a);
+        /* Put line 18 two rows above the editor/CODE splitter. */
+        b->scroll_line = 17 - (a.top_h - 2);
+        if (b->scroll_line < 0)
+            b->scroll_line = 0;
         text_x = a.lw + 1 + a.gutter_w + 3;
-        line_y = a.content_top + 17;
-        app_handle_mouse_event(&a, text_x, line_y, 0, false);
-        app_handle_mouse_event(&a, text_x + 5, line_y, 32, false);
-        app_handle_mouse_event(&a, text_x + 5, line_y, 0, true);
+        select_y = a.content_top + a.top_h - 2;
+        app_handle_mouse_event(&a, text_x, select_y, 0, false);
+        app_handle_mouse_event(&a, text_x + 5, select_y, 32, false);
+        app_handle_mouse_event(&a, text_x + 5, select_y, 0, true);
     }
     check(a.has_selection, "mouse drag creates selection");
     {
         int cx = a.lw + 1 + a.gutter_w + 4;
-        int cy = a.content_top + 17;
+        int cy = select_y;
         app_handle_mouse_event(&a, cx, cy, 2, false);
         check(a.context_menu_active && a.context_menu_copy,
               "right-click shows Copy for selection");
         app_render(&a);
-        app_handle_key_event(&a, KEY_ENTER, NULL);
+        app_handle_mouse_event(&a, cx + 2, cy + 1, 0, false);
+        check(a.context_menu_active && a.clipboard_len == 0,
+              "context menu Copy press does not execute");
+        app_handle_mouse_event(&a, cx + 2, cy + 1, 0, true);
         check(!a.context_menu_active && a.clipboard_len == 5,
-              "context menu Copy works");
+              "context menu Copy works on release");
     }
     app_handle_key_event(&a, 3, NULL); /* Ctrl+C */
     check(a.clipboard_len == 5, "selection copied");
@@ -375,7 +393,7 @@ int main(int argc, char **argv)
     }
     {
         int cx = a.lw + 1 + a.gutter_w + 4;
-        int cy = a.content_top + 17;
+        int cy = select_y;
         app_handle_mouse_event(&a, cx, cy, 2, false);
         check(a.context_menu_active && a.context_menu_paste,
               "right-click enables Paste from clipboard");
@@ -1275,10 +1293,41 @@ int main(int argc, char **argv)
     app_render(&a);
     key(&a, KEY_ESC, NULL);
     check(!a.menu_active, "Esc closes menu");
-    app_handle_mouse_event(&a, 1, 0, 0, false);
-    check(a.menu_active, "top-left menu label opens dropdown");
+    app_handle_mouse_event(&a, 1, 1, 0, false);
+    check(!a.menu_active, "menu label press only shows the pressed state");
+    app_handle_mouse_event(&a, 1, 1, 0, true);
+    check(a.menu_active, "top-left menu label opens dropdown on release");
     app_render(&a);
     key(&a, KEY_ESC, NULL);
+
+    /* Menu items execute on release, not on press. */
+    {
+        int mxs[APP_MENU_GROUPS];
+        int mws[APP_MENU_GROUPS];
+        app_menu_tab_layout(&a, mxs, mws);
+        a.menu_active = true;
+        a.menu_group = 3; /* Format */
+        a.menu_sel = 0;
+        app_handle_mouse_event(&a, mxs[3] + 2, 3, 0, false);
+        check(a.prompt == PROMPT_NONE, "menu item press does not execute");
+        app_handle_mouse_event(&a, mxs[3] + 2, 3, 0, true);
+        check(a.prompt == PROMPT_FORMAT, "menu item executes on release");
+    }
+
+    /* The format dialog's Cancel button also executes on release. */
+    {
+        int boxw = SI_MIN(64, a.cols - 4);
+        int boxh = 10;
+        int bx = (a.cols - boxw) / 2;
+        int by = (a.rows - boxh) / 2;
+        int cancel_x = bx + 50;
+        int cancel_y = by + 5;
+        app_handle_mouse_event(&a, cancel_x, cancel_y, 0, false);
+        check(a.prompt == PROMPT_FORMAT,
+              "format Cancel press only shows the pressed state");
+        app_handle_mouse_event(&a, cancel_x, cancel_y, 0, true);
+        check(a.prompt == PROMPT_NONE, "format Cancel executes on release");
+    }
 
     key(&a, 14, NULL); /* Ctrl+N */
     check(a.dir_active && a.dir_for_new, "Ctrl+N opens new-project folder picker");
@@ -1550,6 +1599,34 @@ int main(int argc, char **argv)
               "compile error window is centered");
         key(&empty, KEY_ENTER, NULL);
         check(!empty.compile_active, "Enter closes compile error window");
+
+        app_handle_mouse_event(&empty, empty.cols - 3, 0, 0, false);
+        check(empty.press_kind == PRESS_TITLE_BUTTON && !empty.quit,
+              "title close press only shows the pressed state");
+        app_handle_mouse_event(&empty, empty.cols - 3, 0, 0, true);
+        check(empty.quit, "title close executes on release");
+        empty.quit = false;
+
+        app_handle_mouse_event(&empty, empty.cols - 11, 0, 0, false);
+        app_handle_mouse_event(&empty, empty.cols - 11, 0, 0, true);
+        check(empty.minimized, "minimize button minimizes the window");
+        app_render(&empty);
+        app_handle_key_event(&empty, KEY_ESC, NULL);
+        check(!empty.minimized, "any key restores the minimized window");
+        app_layout(&empty);
+
+        app_handle_mouse_event(&empty, empty.cols - 7, 0, 0, false);
+        app_handle_mouse_event(&empty, empty.cols - 7, 0, 0, true);
+        check(empty.maximized, "maximize button maximizes the editor");
+        check(empty.lw == 0 && empty.rw == 0,
+              "maximized editor hides the side panes");
+        check(empty.top_h == empty.content_height,
+              "maximized editor hides the CODE pane");
+        app_render(&empty);
+        app_handle_mouse_event(&empty, empty.cols - 7, 0, 0, false);
+        app_handle_mouse_event(&empty, empty.cols - 7, 0, 0, true);
+        check(!empty.maximized && empty.lw > 0 && empty.rw > 0,
+              "restore button brings the panes back");
 
         key(&empty, KEY_ALT_CHAR, "m");
         key(&empty, KEY_RIGHT, NULL);

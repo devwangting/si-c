@@ -97,6 +97,8 @@ static void sgr_move(Str *s, int row, int col)
 }
 
 static void draw_spaces(Str *out, int n);
+static void dialog_text_row(App *a, Str *out, int x, int y, int w,
+                            const char *text, int fg);
 
 /* Draw up to maxw cells from s, optionally padding to maxw. */
 static int draw_text(Str *out, const char *s, size_t len, int maxw, bool pad)
@@ -184,10 +186,142 @@ static void cell(Str *out, const char *text, int width, int bg, int fg,
 
 static void sep_cell(Str *out, App *a)
 {
-    sgr_bg(out, a->theme.panel);
-    sgr_fg(out, a->theme.border);
-    str_puts(out, "\xe2\x94\x82");
+    /* Two adjacent Win95 windows: the left edge is shadow, the right
+     * edge is highlight.  A half block shows both in one column. */
+    sgr_bg(out, a->theme.shadow);
+    sgr_fg(out, a->theme.light);
+    str_puts(out, "\xe2\x96\x90"); /* right half block */
     sgr_reset(out);
+}
+
+static void fill_cells(Str *out, int bg, int n)
+{
+    sgr_bg(out, bg);
+    while (n-- > 0)
+        str_putc(out, ' ');
+}
+
+static void draw_button(Str *out, App *a, int x, int y, int w, int h,
+                        const char *label, bool pressed)
+{
+    const Theme *t = &a->theme;
+    int i;
+    int lw = (int)utf8_text_width(label, strlen(label));
+    int lx;
+    int ly;
+
+    if (w < 4 || h < 3)
+        return;
+    for (i = 0; i < h; i++) {
+        sgr_move(out, y + i, x);
+        if (i == 0) {
+            int j;
+            sgr_bg(out, t->face);
+            sgr_fg(out, pressed ? t->shadow : t->light);
+            for (j = 0; j < w; j++)
+                str_puts(out, "\xe2\x96\x80");
+        } else if (i == h - 1) {
+            int j;
+            sgr_bg(out, t->face);
+            sgr_fg(out, pressed ? t->light : t->shadow);
+            for (j = 0; j < w; j++)
+                str_puts(out, "\xe2\x96\x84");
+        } else {
+            sgr_bg(out, t->face);
+            sgr_fg(out, pressed ? t->shadow : t->light);
+            str_puts(out, "\xe2\x96\x8c");
+            fill_cells(out, t->face, w - 2);
+            sgr_bg(out, t->face);
+            sgr_fg(out, pressed ? t->light : t->shadow);
+            str_puts(out, "\xe2\x96\x90");
+        }
+        sgr_reset(out);
+    }
+    if (lw > w - 4)
+        lw = w - 4;
+    lx = x + 1 + (w - 2 - lw) / 2;
+    if (pressed && lx + lw < x + w - 1)
+        lx++;
+    ly = y + (h - 1) / 2;
+    sgr_move(out, ly, lx);
+    sgr_bg(out, t->face);
+    sgr_fg(out, t->fg);
+    sgr_bold(out);
+    draw_text(out, label, strlen(label), lw, false);
+    sgr_reset(out);
+}
+
+static void draw_caption_button(Str *out, App *a, int x, int y,
+                                const char *glyph, bool pressed)
+{
+    const Theme *t = &a->theme;
+    sgr_move(out, y, x);
+    sgr_bg(out, t->face);
+    sgr_fg(out, pressed ? t->shadow : t->light);
+    str_puts(out, "\xe2\x96\x8c");
+    sgr_bg(out, t->face);
+    sgr_fg(out, t->fg);
+    str_puts(out, glyph);
+    sgr_bg(out, t->face);
+    sgr_fg(out, pressed ? t->light : t->shadow);
+    str_puts(out, "\xe2\x96\x90");
+    sgr_reset(out);
+}
+
+/* Draw a Win95 window frame and title bar.  Content starts at y + 2 and
+ * spans x + 1 .. x + w - 2. */
+static void draw_window_frame(App *a, Str *out, int x, int y, int w, int h,
+                              const char *title, bool active)
+{
+    const Theme *t = &a->theme;
+    int i;
+    int tw = (int)utf8_text_width(title, strlen(title));
+
+    if (w < 4 || h < 3)
+        return;
+    for (i = 0; i < h; i++) {
+        sgr_move(out, y + i, x);
+        if (i == 0) {
+            int j;
+            sgr_bg(out, t->shadow);
+            sgr_fg(out, t->light);
+            for (j = 0; j < w; j++)
+                str_puts(out, "\xe2\x96\x80"); /* white top, dark below */
+        } else if (i == h - 1) {
+            int j;
+            sgr_bg(out, t->face);
+            sgr_fg(out, t->shadow);
+            for (j = 0; j < w; j++)
+                str_puts(out, "\xe2\x96\x84"); /* face top, dark bottom */
+        } else {
+            sgr_bg(out, t->face);
+            sgr_fg(out, t->light);
+            str_puts(out, "\xe2\x96\x8c");
+            if (i == 1) {
+                sgr_bg(out, active ? t->title_bg : t->title_inactive_bg);
+                sgr_fg(out, active ? t->title_fg : t->title_inactive_fg);
+                if (active)
+                    sgr_bold(out);
+                if (tw > w - 4)
+                    tw = w - 4;
+                {
+                    int lead = (w - 2 - tw) / 2;
+                    int j;
+                    for (j = 0; j < lead; j++)
+                        str_putc(out, ' ');
+                    draw_text(out, title, strlen(title), tw, false);
+                    for (j = lead + tw; j < w - 2; j++)
+                        str_putc(out, ' ');
+                }
+            } else {
+                fill_cells(out, t->face, w - 2);
+            }
+            sgr_bg(out, t->face);
+            sgr_fg(out, t->shadow);
+            str_puts(out, "\xe2\x96\x90");
+        }
+        sgr_reset(out);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -325,7 +459,7 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
             }
         }
     }
-    sgr_bg(out, current ? a->theme.current : a->theme.bg);
+    sgr_bg(out, current ? a->theme.current : a->theme.panel);
     sgr_fg(out, a->theme.syn[HL_NORMAL]);
 
     while (i < end && printed < width) {
@@ -381,7 +515,7 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
                 sgr_bg(out, 58);
                 sgr_fg(out, 255);
             } else {
-                sgr_bg(out, current ? a->theme.current : a->theme.bg);
+                sgr_bg(out, current ? a->theme.current : a->theme.panel);
                 sgr_fg(out, a->theme.syn[cur_kind]);
             }
         }
@@ -428,7 +562,7 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
     if (printed < width) {
         /* Do not let a match/highlight/selection background pad the rest
          * of the row (and, in the CODE pane, bleed into CALL FLOW). */
-        sgr_bg(out, current ? a->theme.current : a->theme.bg);
+        sgr_bg(out, current ? a->theme.current : a->theme.panel);
         sgr_fg(out, a->theme.syn[cur_kind]);
         draw_spaces(out, width - printed);
     }
@@ -451,13 +585,13 @@ static void draw_editor_row(App *a, Str *out, int row, int line)
 
     (void)row;
     if (!b || line < 0 || (size_t)line >= buf_line_count(b)) {
-        sgr_bg(out, t->bg);
+        sgr_bg(out, t->panel);
         draw_spaces(out, a->cw);
         sgr_reset(out);
         return;
     }
-    sgr_bg(out, current ? t->current : t->panel);
-    sgr_fg(out, current ? t->syn[HL_NORMAL] : t->dim);
+    sgr_bg(out, current ? t->current : t->face);
+    sgr_fg(out, current ? t->fg : t->dim);
     if (current)
         sgr_bold(out);
     snprintf(num, sizeof(num), "%*d", a->gutter_w, line + 1);
@@ -1033,14 +1167,21 @@ static bool draw_call_flow_pane(App *a, Str *out, int top, int pane_h)
 
 static void draw_title(App *a, Str *out)
 {
+    const Theme *t = &a->theme;
     Str text;
     int i;
+    int bx = a->cols - 12;
+    int maxw;
+    bool pressed = a->press_kind == PRESS_TITLE_BUTTON && a->press_inside;
 
+    if (bx < 1)
+        bx = 1;
+    maxw = bx - 2;
     str_init(&text);
     if (a->project.root)
-        str_printf(&text, " SI-C  %s  ", path_basename(a->project.root));
+        str_printf(&text, " SI-C - %s  ", path_basename(a->project.root));
     else
-        str_puts(&text, " SI-C  [no project]  ");
+        str_puts(&text, " SI-C - [no project]  ");
     if (a->nbuf == 0) {
         str_puts(&text, "[no file]");
     } else {
@@ -1055,51 +1196,78 @@ static void draw_title(App *a, Str *out)
                 str_putc(&text, '*');
             if (i == a->active)
                 str_putc(&text, ']');
-            if (utf8_text_width(text.data, text.len) > a->cols - 18)
+            if (utf8_text_width(text.data, text.len) > maxw)
                 break;
         }
         if (i < a->nbuf - 1)
             str_printf(&text, " +%d", a->nbuf - i - 1);
     }
-    {
-        int xs[APP_MENU_GROUPS];
-        int ws[APP_MENU_GROUPS];
-        int mi;
-        int menu_w;
-        app_menu_tab_layout(a, xs, ws);
-        menu_w = xs[APP_MENU_GROUPS - 1] + ws[APP_MENU_GROUPS - 1];
-        for (mi = 0; mi < APP_MENU_GROUPS; mi++) {
-            const char *name = app_menu_group_name(mi);
-            bool active = a->menu_active && a->menu_group == mi;
-            sgr_move(out, 0, xs[mi]);
-            sgr_bg(out, active ? a->theme.accent_bg : a->theme.status_bg);
-            sgr_fg(out, active ? a->theme.selection_fg : 255);
-            str_putc(out, ' ');
-            draw_text(out, name, strlen(name), ws[mi] - 2, false);
-            str_putc(out, ' ');
-        }
-        sgr_move(out, 0, menu_w + 1);
-        sgr_bg(out, a->theme.status_bg);
-        sgr_bold(out);
-        sgr_fg(out, 255);
-        if (menu_w + 1 < a->cols)
-            draw_text(out, text.data ? text.data : "", text.len,
-                      a->cols - menu_w - 1, true);
-    }
+    sgr_move(out, 0, 0);
+    fill_cells(out, t->title_bg, a->cols);
+    sgr_move(out, 0, 1);
+    sgr_bg(out, t->title_bg);
+    sgr_fg(out, t->title_fg);
+    sgr_bold(out);
+    if (maxw > 0)
+        draw_text(out, text.data ? text.data : "", text.len, maxw, true);
     sgr_reset(out);
+    draw_caption_button(out, a, bx, 0, "_", pressed && a->press_arg == 0);
+    draw_caption_button(out, a, bx + 4, 0,
+                        a->maximized ? "\xe2\x9d\x90" : "\xe2\x96\xa1",
+                        pressed && a->press_arg == 1);
+    draw_caption_button(out, a, bx + 8, 0, "\xc3\x97",
+                        pressed && a->press_arg == 2);
     str_free(&text);
+}
+
+static void draw_menubar(App *a, Str *out)
+{
+    const Theme *t = &a->theme;
+    int xs[APP_MENU_GROUPS];
+    int ws[APP_MENU_GROUPS];
+    int i;
+
+    app_menu_tab_layout(a, xs, ws);
+    sgr_move(out, 1, 0);
+    fill_cells(out, t->face, a->cols);
+    for (i = 0; i < APP_MENU_GROUPS; i++) {
+        const char *name = app_menu_group_name(i);
+        bool open = a->menu_active && a->menu_group == i;
+        bool down = a->press_kind == PRESS_MENU_TAB && a->press_inside &&
+                    a->press_arg == i;
+        sgr_move(out, 1, xs[i]);
+        sgr_bg(out, open || down ? t->accent_bg : t->face);
+        sgr_fg(out, open || down ? t->selection_fg : t->fg);
+        if (open || down)
+            sgr_bold(out);
+        str_putc(out, ' ');
+        draw_text(out, name, strlen(name), ws[i] - 2, false);
+        str_putc(out, ' ');
+        sgr_reset(out);
+    }
+}
+
+static void title_cell(Str *out, App *a, const char *text, int width,
+                       bool active)
+{
+    const Theme *t = &a->theme;
+    sgr_bg(out, active ? t->title_bg : t->title_inactive_bg);
+    sgr_fg(out, active ? t->title_fg : t->title_inactive_fg);
+    if (active)
+        sgr_bold(out);
+    draw_text(out, text, strlen(text), width, true);
+    sgr_reset(out);
 }
 
 static void draw_header(App *a, Str *out)
 {
-    const Theme *t = &a->theme;
     char title[256];
     Buffer *b = app_buffer(a);
+    int row = a->content_top - 1;
 
-    sgr_move(out, 1, 0);
-    sgr_bg(out, t->panel);
-    cell(out, " FILE OUTLINE ", a->lw, t->panel,
-         a->focus == FOCUS_OUTLINE ? t->selection_fg : t->dim, false);
+    sgr_move(out, row, 0);
+    title_cell(out, a, " FILE OUTLINE ", a->lw,
+               a->focus == FOCUS_OUTLINE);
     sep_cell(out, a);
 
     if (b) {
@@ -1108,8 +1276,7 @@ static void draw_header(App *a, Str *out)
     } else {
         snprintf(title, sizeof(title), " SI-C ");
     }
-    cell(out, title, a->cw, t->panel,
-         a->focus == FOCUS_EDITOR ? t->selection_fg : t->fg, true);
+    title_cell(out, a, title, a->cw, a->focus == FOCUS_EDITOR);
     if (a->rw > 0) {
         sep_cell(out, a);
         if (a->view.kind == VIEW_CONTEXT &&
@@ -1127,8 +1294,7 @@ static void draw_header(App *a, Str *out)
             snprintf(title, sizeof(title), " PROJECT FILES (%lu) ",
                      (unsigned long)a->project.file_count);
         }
-        cell(out, title, a->rw, t->panel,
-             a->focus == FOCUS_PROJECT ? t->selection_fg : t->dim, false);
+        title_cell(out, a, title, a->rw, a->focus == FOCUS_PROJECT);
     }
     sgr_reset(out);
 }
@@ -1207,8 +1373,8 @@ static void draw_hint(App *a, Str *out)
         hint = " F2 outline  Ctrl+F3 call-flow  Ctrl+F4 editor  F3 next  F4 prev  F7 files  F6 format  ^F find  F8 highlight  F10 back  ^F10 fwd  ^F5 compile  F12 def  F1 help ";
 
     sgr_move(out, a->rows - 2, 0);
-    sgr_bg(out, a->theme.panel_alt);
-    sgr_fg(out, a->theme.dim);
+    sgr_bg(out, a->theme.face);
+    sgr_fg(out, a->theme.fg);
     draw_text(out, hint, strlen(hint), a->cols, true);
     sgr_reset(out);
 }
@@ -1220,7 +1386,7 @@ static void draw_status(App *a, Str *out)
 
     sgr_move(out, row, 0);
     sgr_bg(out, t->status_bg);
-    sgr_fg(out, 255);
+    sgr_fg(out, t->fg);
 
     if (a->prompt != PROMPT_NONE) {
         const char *label = "";
@@ -1312,8 +1478,8 @@ static void draw_status(App *a, Str *out)
         left_w = a->cols - info_w;
         if (left_w < 0)
             left_w = 0;
-        cell(out, a->status, left_w, t->status_bg, 255, true);
-        cell(out, info, info_w, t->status_bg, 220, false);
+        cell(out, a->status, left_w, t->status_bg, t->fg, true);
+        cell(out, info, info_w, t->panel_alt, t->fg, false);
     }
 
     if (!a->help && a->focus == FOCUS_EDITOR && app_buffer(a)) {
@@ -1343,9 +1509,8 @@ static void draw_project_name_prompt(App *a, Str *out)
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
     int content = boxw - 4;
-    int i;
     char parent[512];
-    int parent_cols;
+    char line[600];
     int input_cols;
     int cursor_col;
 
@@ -1354,85 +1519,36 @@ static void draw_project_name_prompt(App *a, Str *out)
 
     path_shorten(a->pending_parent[0] ? a->pending_parent : "",
                  SI_MAX(10, content - 9), parent, sizeof(parent));
-    parent_cols = (int)utf8_text_width(parent, strlen(parent));
     input_cols = (int)utf8_text_width(a->prompt_text,
                                       (size_t)a->prompt_len);
     cursor_col = (int)utf8_text_width(a->prompt_text,
                                       (size_t)a->prompt_cursor);
 
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                draw_center(out, "NEW PROJECT", content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 3) {
-                char line[600];
-                snprintf(line, sizeof(line), "Parent: %s", parent);
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, line, strlen(line), content, false);
-                sgr_fg(out, a->theme.border);
-                if ((int)strlen(line) < content)
-                    draw_spaces(out, content - (int)strlen(line));
-                str_putc(out, ' ');
-            } else if (i == 4) {
-                const char *label = "Project folder name:";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, label, strlen(label), content, false);
-                if ((int)strlen(label) < content)
-                    draw_spaces(out, content - (int)strlen(label));
-                str_putc(out, ' ');
-            } else if (i == 5) {
-                int used;
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                str_puts(out, "> ");
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.fg);
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, a->prompt_text, (size_t)a->prompt_len,
-                          content - 2, false);
-                used = 2 + input_cols;
-                if (used < content)
-                    draw_spaces(out, content - used);
-                str_putc(out, ' ');
-                a->cursor_x = x + 2 + 2 + cursor_col;
-                a->cursor_y = y + i;
-                if (a->cursor_x > x + boxw - 2)
-                    a->cursor_x = x + boxw - 2;
-                a->show_cursor = true;
-            } else if (i == 7) {
-                const char *hint = "Enter: create    Esc: cancel";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                if ((int)strlen(hint) < content)
-                    draw_spaces(out, content - (int)strlen(hint));
-                str_putc(out, ' ');
-            } else {
-                draw_spaces(out, content);
-                str_putc(out, ' ');
-            }
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, "NEW PROJECT", true);
+    snprintf(line, sizeof(line), "Parent: %s", parent);
+    dialog_text_row(a, out, x + 2, y + 3, content, line, a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 4, content, "Project folder name:",
+                    a->theme.dim);
+    sgr_move(out, y + 5, x + 2);
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, a->theme.fg);
+    sgr_bold(out);
+    str_puts(out, "> ");
+    {
+        int used = 2 + input_cols;
+        draw_text(out, a->prompt_text, (size_t)a->prompt_len,
+                  content - 2, false);
+        if (used < content)
+            draw_spaces(out, content - used);
     }
-    (void)parent_cols;
+    sgr_reset(out);
+    a->cursor_x = x + 4 + cursor_col;
+    a->cursor_y = y + 5;
+    if (a->cursor_x > x + boxw - 2)
+        a->cursor_x = x + boxw - 2;
+    a->show_cursor = true;
+    dialog_text_row(a, out, x + 2, y + 7, content,
+                    "Enter: create    Esc: cancel", a->theme.dim);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1447,7 +1563,6 @@ static void draw_input_modal(App *a, Str *out, const char *title,
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
     int content = boxw - 4;
-    int i;
     int cursor_col;
 
     if (boxw < 40 || boxh >= a->rows)
@@ -1455,79 +1570,44 @@ static void draw_input_modal(App *a, Str *out, const char *title,
     cursor_col = (int)utf8_text_width(a->prompt_text,
                                       (size_t)a->prompt_cursor);
 
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                sgr_bold(out);
-                draw_center(out, title, content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 2) {
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, message, strlen(message), content, false);
-                if ((int)strlen(message) < content)
-                    draw_spaces(out, content - (int)strlen(message));
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 3) {
-                int used;
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                sgr_bold(out);
-                str_puts(out, "> ");
-                used = 2 + draw_text(out, a->prompt_text,
-                                     (size_t)a->prompt_len,
-                                     content - 2, false);
-                if (used < content)
-                    draw_spaces(out, content - used);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-                a->cursor_x = x + 2 + 2 + cursor_col;
-                a->cursor_y = y + i;
-                if (a->cursor_x > x + boxw - 2)
-                    a->cursor_x = x + boxw - 2;
-                a->show_cursor = true;
-            } else if (i == 4) {
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                if ((int)strlen(hint) < content)
-                    draw_spaces(out, content - (int)strlen(hint));
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else {
-                draw_spaces(out, content);
-                str_putc(out, ' ');
-            }
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
+    dialog_text_row(a, out, x + 2, y + 2, content, message, a->theme.fg);
+    sgr_move(out, y + 3, x + 2);
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, a->theme.fg);
+    sgr_bold(out);
+    str_puts(out, "> ");
+    {
+        int used = 2 + draw_text(out, a->prompt_text,
+                                 (size_t)a->prompt_len, content - 2, false);
+        if (used < content)
+            draw_spaces(out, content - used);
     }
+    sgr_reset(out);
+    a->cursor_x = x + 2 + 2 + cursor_col;
+    a->cursor_y = y + 3;
+    if (a->cursor_x > x + boxw - 2)
+        a->cursor_x = x + boxw - 2;
+    a->show_cursor = true;
+    dialog_text_row(a, out, x + 2, y + 4, content, hint, a->theme.dim);
+}
+
+static void dialog_text_row(App *a, Str *out, int x, int y, int w,
+                            const char *text, int fg)
+{
+    sgr_move(out, y, x);
+    sgr_bg(out, a->theme.face);
+    sgr_fg(out, fg);
+    draw_text(out, text, strlen(text), w, true);
+    sgr_reset(out);
 }
 
 static void draw_quit_modal(App *a, Str *out)
 {
-    int boxw = SI_MIN(68, a->cols - 4);
-    int boxh = 9;
+    int boxw = SI_MIN(70, a->cols - 4);
+    int boxh = 12;
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
-    int content = boxw - 4;
     int i;
     int dirty = 0;
     int shown = 0;
@@ -1556,142 +1636,54 @@ static void draw_quit_modal(App *a, Str *out)
     if (boxw < 44 || boxh >= a->rows)
         return;
 
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else if (i == 1) {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            sgr_bg(out, a->theme.accent_bg);
-            sgr_fg(out, a->theme.selection_fg);
-            sgr_bold(out);
-            draw_center(out, "UNSAVED CHANGES", content);
-            sgr_reset(out);
-            sgr_bg(out, a->theme.panel_alt);
-            sgr_fg(out, a->theme.border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 2) {
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, msg, strlen(msg), content, false);
-                if ((int)strlen(msg) < content)
-                    draw_spaces(out, content - (int)strlen(msg));
-            } else if (i == 3) {
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, list, strlen(list), content, false);
-                if ((int)strlen(list) < content)
-                    draw_spaces(out, content - (int)strlen(list));
-            } else if (i == 5) {
-                sgr_fg(out, a->theme.fg);
-                {
-                    const char *s = "[Y]  Save all and quit";
-                    sgr_fg(out, a->theme.fg);
-                    draw_text(out, s, strlen(s), content, false);
-                    if ((int)strlen(s) < content)
-                        draw_spaces(out, content - (int)strlen(s));
-                }
-            } else if (i == 6) {
-                {
-                    const char *s = "[N]  Discard changes and quit";
-                    sgr_fg(out, a->theme.fg);
-                    draw_text(out, s, strlen(s), content, false);
-                    if ((int)strlen(s) < content)
-                        draw_spaces(out, content - (int)strlen(s));
-                }
-            } else if (i == 7) {
-                {
-                    const char *s = "[C] / Esc  Cancel";
-                    sgr_fg(out, a->theme.dim);
-                    draw_text(out, s, strlen(s), content, false);
-                    if ((int)strlen(s) < content)
-                        draw_spaces(out, content - (int)strlen(s));
-                }
-            } else {
-                draw_spaces(out, content);
-            }
-            sgr_fg(out, a->theme.border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, "UNSAVED CHANGES", true);
+    dialog_text_row(a, out, x + 2, y + 2, boxw - 4, msg, a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 3, boxw - 4, list, a->theme.dim);
+    dialog_text_row(a, out, x + 2, y + 9, boxw - 4,
+                    "Y save all   N discard   C cancel", a->theme.dim);
+    for (i = 0; i < 3; i++) {
+        int bx;
+        int by;
+        int bw;
+        int bh;
+        bool pressed;
+        if (!app_prompt_button_rect(a, i, &bx, &by, &bw, &bh))
+            continue;
+        pressed = a->press_kind == PRESS_PROMPT_BUTTON &&
+                  a->press_inside && a->press_arg == i;
+        draw_button(out, a, bx, by, bw, bh,
+                    app_prompt_button_label(a, i), pressed);
     }
     a->show_cursor = false;
 }
 
 static void draw_format_modal(App *a, Str *out)
 {
-    int boxw = SI_MIN(52, a->cols - 4);
-    int boxh = 7;
+    int boxw = SI_MIN(64, a->cols - 4);
+    int boxh = 10;
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
-    int content = boxw - 4;
     int i;
     if (boxw < 40 || boxh >= a->rows)
         return;
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                sgr_bold(out);
-                draw_center(out, "FORMAT CODE", content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 2) {
-                const char *s = "Choose formatting scope:";
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, s, strlen(s), content, false);
-                if ((int)strlen(s) < content)
-                    draw_spaces(out, content - (int)strlen(s));
-            } else if (i == 3) {
-                const char *s = "[C]  Current file";
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, s, strlen(s), content, false);
-                if ((int)strlen(s) < content)
-                    draw_spaces(out, content - (int)strlen(s));
-            } else if (i == 4) {
-                const char *s = "[A]  All project files";
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, s, strlen(s), content, false);
-                if ((int)strlen(s) < content)
-                    draw_spaces(out, content - (int)strlen(s));
-            } else if (i == 5) {
-                const char *s = "[Esc]  Cancel";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, s, strlen(s), content, false);
-                if ((int)strlen(s) < content)
-                    draw_spaces(out, content - (int)strlen(s));
-            } else {
-                draw_spaces(out, content);
-            }
-            sgr_fg(out, a->theme.border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, "FORMAT CODE", true);
+    dialog_text_row(a, out, x + 2, y + 2, boxw - 4,
+                    "Choose formatting scope:", a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 8, boxw - 4,
+                    "C current file   A all files   Esc cancel",
+                    a->theme.dim);
+    for (i = 0; i < 3; i++) {
+        int bx;
+        int by;
+        int bw;
+        int bh;
+        bool pressed;
+        if (!app_prompt_button_rect(a, i, &bx, &by, &bw, &bh))
+            continue;
+        pressed = a->press_kind == PRESS_PROMPT_BUTTON &&
+                  a->press_inside && a->press_arg == i;
+        draw_button(out, a, bx, by, bw, bh,
+                    app_prompt_button_label(a, i), pressed);
     }
     a->show_cursor = false;
 }
@@ -1705,7 +1697,6 @@ static void draw_search_prompt(App *a, Str *out)
     int x = (a->cols - boxw) / 2;
     int y = 1;
     int content = boxw - 4;
-    int i;
     int cursor_col;
 
     switch (a->prompt) {
@@ -1726,60 +1717,25 @@ static void draw_search_prompt(App *a, Str *out)
         return;
     cursor_col = (int)utf8_text_width(a->prompt_text,
                                       (size_t)a->prompt_cursor);
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                sgr_bold(out);
-                draw_center(out, title, content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 2) {
-                int used;
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                sgr_bold(out);
-                str_puts(out, "> ");
-                used = 2 + draw_text(out, a->prompt_text,
-                                     (size_t)a->prompt_len,
-                                     content - 2, false);
-                if (used < content)
-                    draw_spaces(out, content - used);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-                a->cursor_x = x + 4 + cursor_col;
-                a->cursor_y = y + i;
-                if (a->cursor_x > x + boxw - 2)
-                    a->cursor_x = x + boxw - 2;
-                a->show_cursor = true;
-            } else {
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                if ((int)strlen(hint) < content)
-                    draw_spaces(out, content - (int)strlen(hint));
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            }
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
+    sgr_move(out, y + 2, x + 2);
+    sgr_bg(out, a->theme.panel);
+    sgr_fg(out, a->theme.fg);
+    sgr_bold(out);
+    str_puts(out, "> ");
+    {
+        int used = 2 + draw_text(out, a->prompt_text,
+                                 (size_t)a->prompt_len, content - 2, false);
+        if (used < content)
+            draw_spaces(out, content - used);
     }
+    sgr_reset(out);
+    a->cursor_x = x + 4 + cursor_col;
+    a->cursor_y = y + 2;
+    if (a->cursor_x > x + boxw - 2)
+        a->cursor_x = x + boxw - 2;
+    a->show_cursor = true;
+    dialog_text_row(a, out, x + 2, y + 3, content, hint, a->theme.dim);
 }
 
 static void draw_prompt_modal(App *a, Str *out)
@@ -1821,86 +1777,35 @@ static void draw_relation_modal(App *a, Str *out)
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
     int content = boxw - 4;
-    int i;
     const char *title = a->relation_building
                             ? "BUILDING RELATION TABLES"
                             : "RELATION TABLES READY";
 
     if (boxw < 40 || boxh >= a->rows)
         return;
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                draw_center(out, title, content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 3) {
-                char line[256];
-                snprintf(line, sizeof(line), "files: %lu    symbols: %lu",
-                         (unsigned long)a->relation_files,
-                         (unsigned long)a->relation_symbols);
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, line, strlen(line), content, false);
-                sgr_fg(out, a->theme.border);
-                draw_spaces(out, content -
-                            (int)utf8_text_width(line, strlen(line)));
-                str_putc(out, ' ');
-            } else if (i == 4 && !a->relation_building) {
-                char line[256];
-                snprintf(line, sizeof(line),
-                         "call edges: %lu    variable uses: %lu",
-                         (unsigned long)a->relation_edges,
-                         (unsigned long)a->relation_vars);
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, line, strlen(line), content, false);
-                sgr_fg(out, a->theme.border);
-                draw_spaces(out, content -
-                            (int)utf8_text_width(line, strlen(line)));
-                str_putc(out, ' ');
-            } else if (i == 6 && a->relation_building) {
-                const char *line = "Scanning all files and building edges...";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, line, strlen(line), content, false);
-                draw_spaces(out, content -
-                            (int)utf8_text_width(line, strlen(line)));
-                str_putc(out, ' ');
-            } else if (i == 7 && !a->relation_building) {
-                const char *hint = "Enter / Esc / mouse click: OK";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                draw_spaces(out, content -
-                            (int)utf8_text_width(hint, strlen(hint)));
-                str_putc(out, ' ');
-            } else if (i == 9 && !a->relation_building) {
-                const char *ok = "[ OK ]";
-                sgr_bg(out, a->theme.accent_bg);
-                sgr_fg(out, a->theme.selection_fg);
-                draw_center(out, ok, content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else {
-                draw_spaces(out, content);
-            }
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
+    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
+    {
+        char line[256];
+        snprintf(line, sizeof(line), "files: %lu    symbols: %lu",
+                 (unsigned long)a->relation_files,
+                 (unsigned long)a->relation_symbols);
+        dialog_text_row(a, out, x + 2, y + 3, content, line, a->theme.fg);
+    }
+    if (a->relation_building) {
+        dialog_text_row(a, out, x + 2, y + 6, content,
+                        "Scanning all files and building edges...",
+                        a->theme.dim);
+    } else {
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "call edges: %lu    variable uses: %lu",
+                 (unsigned long)a->relation_edges,
+                 (unsigned long)a->relation_vars);
+        dialog_text_row(a, out, x + 2, y + 4, content, line, a->theme.fg);
+        dialog_text_row(a, out, x + 2, y + 7, content,
+                        "Enter / Esc / mouse click: OK", a->theme.dim);
+        draw_button(out, a, x + (boxw - 10) / 2, y + 8, 10, 3, "OK",
+                    false);
     }
     a->show_cursor = false;
 }
@@ -1916,77 +1821,23 @@ static void draw_large_project_prompt(App *a, Str *out)
     int x = (a->cols - boxw) / 2;
     int y = (a->rows - boxh) / 2;
     int content = boxw - 4;
-    int i;
     char line[256];
 
     if (boxw < 48 || boxh >= a->rows)
         return;
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                draw_center(out, "LARGE PROJECT", content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 3) {
-                snprintf(line, sizeof(line), "files: %lu    depth: %d",
-                         (unsigned long)a->project.file_count,
-                         a->project.scan_depth);
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, line, strlen(line), content, false);
-                if ((int)strlen(line) < content)
-                    draw_spaces(out, content - (int)strlen(line));
-                str_putc(out, ' ');
-            } else if (i == 4) {
-                const char *msg =
-                    "Relation tables were not built at startup.";
-                sgr_fg(out, a->theme.fg);
-                draw_text(out, msg, strlen(msg), content, false);
-                if ((int)strlen(msg) < content)
-                    draw_spaces(out, content - (int)strlen(msg));
-                str_putc(out, ' ');
-            } else if (i == 5) {
-                const char *msg =
-                    "This keeps opening a very large tree responsive.";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, msg, strlen(msg), content, false);
-                if ((int)strlen(msg) < content)
-                    draw_spaces(out, content - (int)strlen(msg));
-                str_putc(out, ' ');
-            } else if (i == 7) {
-                const char *msg =
-                    "Alt/Opt+R: build now  Enter: browse without it";
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                draw_text(out, msg, strlen(msg), content, false);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                if ((int)strlen(msg) < content)
-                    draw_spaces(out, content - (int)strlen(msg));
-                str_putc(out, ' ');
-            } else {
-                draw_spaces(out, content);
-                str_putc(out, ' ');
-            }
-            str_puts(out, "\xe2\x94\x82");
-        }
-        sgr_reset(out);
-    }
+    draw_window_frame(a, out, x, y, boxw, boxh, "LARGE PROJECT", true);
+    snprintf(line, sizeof(line), "files: %lu    depth: %d",
+             (unsigned long)a->project.file_count, a->project.scan_depth);
+    dialog_text_row(a, out, x + 2, y + 3, content, line, a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 4, content,
+                    "Relation tables were not built at startup.",
+                    a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 5, content,
+                    "This keeps opening a very large tree responsive.",
+                    a->theme.dim);
+    dialog_text_row(a, out, x + 2, y + 7, content,
+                    "Alt/Opt+R: build now  Enter: browse without it",
+                    a->theme.fg);
     a->show_cursor = false;
 }
 
@@ -2013,90 +1864,42 @@ static void draw_project_picker(App *a, Str *out)
     } else {
         snprintf(title, sizeof(title), "OPEN PROJECT");
     }
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                sgr_fg(out, a->theme.fg);
-                sgr_bold(out);
-                draw_center(out, title, content);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            } else if (i == 2) {
-                if (a->recent_projects.count > 0) {
-                    const char *label = "Recent projects";
-                    sgr_fg(out, a->theme.dim);
-                    draw_text(out, label, strlen(label), content, false);
-                    if ((int)strlen(label) < content)
-                        draw_spaces(out, content - (int)strlen(label));
-                    sgr_fg(out, a->theme.border);
-                } else {
-                    draw_spaces(out, content);
-                }
-                str_putc(out, ' ');
-            } else if (i < boxh - 2) {
-                int idx = a->project_scroll + (i - 3);
-                if (idx >= 0 && (size_t)idx < a->recent_projects.count) {
-                    const char *path = a->recent_projects.items[idx];
-                    const char *base = path_basename(path);
-                    const char *marker = path_is_dir(path) ? "" : "! ";
-                    char shown[1024];
-                    char label[1400];
-                    int avail;
-                    bool selected = idx == a->project_sel;
-                    bool exists = marker[0] == '\0';
+    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
+    if (a->recent_projects.count > 0)
+        dialog_text_row(a, out, x + 2, y + 2, content, "Recent projects",
+                        a->theme.dim);
+    for (i = 3; i < boxh - 2; i++) {
+        int idx = a->project_scroll + (i - 3);
+        sgr_move(out, y + i, x + 2);
+        if (idx >= 0 && (size_t)idx < a->recent_projects.count) {
+            const char *path = a->recent_projects.items[idx];
+            const char *base = path_basename(path);
+            const char *marker = path_is_dir(path) ? "" : "! ";
+            char shown[1024];
+            char label[1400];
+            int avail;
+            bool selected = idx == a->project_sel;
+            bool exists = marker[0] == '\0';
 
-                    avail = content -
-                            (int)utf8_text_width(base, strlen(base)) - 2;
-                    if (avail < 8)
-                        avail = 8;
-                    path_shorten(path, avail, shown, sizeof(shown));
-                    snprintf(label, sizeof(label), "%s%s  %s", marker,
-                             base, shown);
-                    if (selected) {
-                        sgr_bg(out, a->theme.accent_bg);
-                        sgr_fg(out, a->theme.selection_fg);
-                    } else if (!exists) {
-                        sgr_fg(out, a->theme.dim);
-                    } else {
-                        sgr_fg(out, a->theme.fg);
-                    }
-                    draw_text(out, label, strlen(label), content, true);
-                    sgr_reset(out);
-                    sgr_bg(out, a->theme.panel_alt);
-                    sgr_fg(out, a->theme.border);
-                    str_putc(out, ' ');
-                } else {
-                    sgr_fg(out, a->theme.border);
-                    draw_spaces(out, content);
-                    str_putc(out, ' ');
-                }
-            } else {
-                const char *hint =
-                    "Enter open   Ctrl+O browse   Ctrl+N new   Esc close";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                if ((int)strlen(hint) < content)
-                    draw_spaces(out, content - (int)strlen(hint));
-                sgr_fg(out, a->theme.border);
-                str_putc(out, ' ');
-            }
-            str_puts(out, "\xe2\x94\x82");
+            avail = content - (int)utf8_text_width(base, strlen(base)) - 2;
+            if (avail < 8)
+                avail = 8;
+            path_shorten(path, avail, shown, sizeof(shown));
+            snprintf(label, sizeof(label), "%s%s  %s", marker, base, shown);
+            sgr_bg(out, selected ? a->theme.accent_bg : a->theme.face);
+            sgr_fg(out, selected ? a->theme.selection_fg
+                                 : (exists ? a->theme.fg : a->theme.dim));
+            if (selected)
+                sgr_bold(out);
+            draw_text(out, label, strlen(label), content, true);
+        } else {
+            fill_cells(out, a->theme.face, content);
         }
         sgr_reset(out);
     }
+    dialog_text_row(a, out, x + 2, y + boxh - 2, content,
+                    "Enter open   Ctrl+O browse   Ctrl+N new   Esc close",
+                    a->theme.dim);
     a->show_cursor = false;
 }
 
@@ -2115,99 +1918,46 @@ static void draw_dir_picker(App *a, Str *out)
 
     if (boxw < 40 || boxh < 10)
         return;
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (i == 1) {
-                const char *title = a->dir_for_new
-                                        ? "NEW PROJECT: SELECT PARENT FOLDER"
-                                        : "OPEN PROJECT: SELECT FOLDER";
-                sgr_fg(out, a->theme.fg);
+    draw_window_frame(a, out, x, y, boxw, boxh,
+                      a->dir_for_new
+                          ? "NEW PROJECT: SELECT PARENT FOLDER"
+                          : "OPEN PROJECT: SELECT FOLDER",
+                      true);
+    {
+        char shown[1024];
+        path_shorten(a->dir_path, content, shown, sizeof(shown));
+        dialog_text_row(a, out, x + 2, y + 2, content, shown,
+                        a->theme.dim);
+    }
+    dialog_text_row(a, out, x + 2, y + 3, content, "Folders",
+                    a->theme.dim);
+    for (i = 4; i < boxh - 2; i++) {
+        int idx = a->dir_scroll + (i - 4);
+        int count = (int)a->dir_count + 2;
+        sgr_move(out, y + i, x + 2);
+        if (idx >= 0 && idx < count) {
+            bool selected = idx == a->dir_sel;
+            char label[1200];
+            if (idx == 0)
+                snprintf(label, sizeof(label), "[ Use this folder ]");
+            else if (idx == 1)
+                snprintf(label, sizeof(label), "..");
+            else
+                snprintf(label, sizeof(label), "%s/",
+                         a->dir_items[idx - 2]);
+            sgr_bg(out, selected ? a->theme.accent_bg : a->theme.face);
+            sgr_fg(out, selected ? a->theme.selection_fg : a->theme.fg);
+            if (selected)
                 sgr_bold(out);
-                draw_text(out, title, strlen(title), content, false);
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-            } else if (i == 2) {
-                char shown[1024];
-                path_shorten(a->dir_path, content, shown, sizeof(shown));
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, shown, strlen(shown), content, false);
-                sgr_fg(out, a->theme.border);
-            } else if (i == 3) {
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, "Folders", 7, content, false);
-                sgr_fg(out, a->theme.border);
-            } else if (i < boxh - 2) {
-                int slot = i - 4;
-                int idx = a->dir_scroll + slot;
-                int count = (int)a->dir_count + 2;
-                if (idx >= 0 && idx < count) {
-                    bool selected = idx == a->dir_sel;
-                    char label[1200];
-                    if (idx == 0)
-                        snprintf(label, sizeof(label), "[ Use this folder ]");
-                    else if (idx == 1)
-                        snprintf(label, sizeof(label), "..");
-                    else
-                        snprintf(label, sizeof(label), "%s/",
-                                 a->dir_items[idx - 2]);
-                    if (selected) {
-                        sgr_bg(out, a->theme.accent_bg);
-                        sgr_fg(out, a->theme.selection_fg);
-                    } else {
-                        sgr_fg(out, a->theme.fg);
-                    }
-                    draw_text(out, label, strlen(label), content, false);
-                    if (selected) {
-                        sgr_reset(out);
-                        sgr_bg(out, a->theme.panel_alt);
-                        sgr_fg(out, a->theme.border);
-                    }
-                }
-            } else {
-                const char *hint =
-                    "Enter open/select   Backspace parent   Esc cancel";
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                sgr_fg(out, a->theme.border);
-            }
-            {
-                int used = 0;
-                if (i >= 4 && i < boxh - 2) {
-                    int idx = a->dir_scroll + i - 4;
-                    int count = (int)a->dir_count + 2;
-                    if (idx >= 0 && idx < count) {
-                        char label[1200];
-                        if (idx == 0)
-                            snprintf(label, sizeof(label),
-                                     "[ Use this folder ]");
-                        else if (idx == 1)
-                            snprintf(label, sizeof(label), "..");
-                        else
-                            snprintf(label, sizeof(label), "%s/",
-                                     a->dir_items[idx - 2]);
-                        used = utf8_text_width(label, strlen(label));
-                    }
-                }
-                if (used < content)
-                    draw_spaces(out, content - used);
-            }
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
+            draw_text(out, label, strlen(label), content, true);
+        } else {
+            fill_cells(out, a->theme.face, content);
         }
         sgr_reset(out);
     }
+    dialog_text_row(a, out, x + 2, y + boxh - 2, content,
+                    "Enter open/select   Backspace parent   Esc cancel",
+                    a->theme.dim);
     a->show_cursor = false;
 }
 
@@ -2238,20 +1988,21 @@ static void draw_context_menu(App *a, Str *out)
         y = 0;
     for (i = 0; i < h; i++) {
         sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
         if (i == 0 || i == h - 1) {
             int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < w - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
+            sgr_bg(out, i == 0 ? a->theme.shadow : a->theme.face);
+            sgr_fg(out, i == 0 ? a->theme.light : a->theme.shadow);
+            for (j = 0; j < w; j++)
+                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
         } else {
             int item = i - 1;
             bool sel = item == a->context_menu_sel;
-            str_puts(out, "\xe2\x94\x82");
+            sgr_bg(out, a->theme.face);
+            sgr_fg(out, a->theme.light);
+            str_puts(out, "\xe2\x96\x8c");
+            sgr_bg(out, a->theme.face);
             str_putc(out, ' ');
-            sgr_bg(out, sel ? a->theme.accent_bg : a->theme.panel_alt);
+            sgr_bg(out, sel ? a->theme.accent_bg : a->theme.face);
             if (enabled[item])
                 sgr_fg(out, sel ? a->theme.selection_fg : a->theme.fg);
             else
@@ -2260,10 +2011,10 @@ static void draw_context_menu(App *a, Str *out)
                 sgr_bold(out);
             draw_text(out, items[item], strlen(items[item]), content, true);
             sgr_reset(out);
-            sgr_bg(out, a->theme.panel_alt);
-            sgr_fg(out, a->theme.border);
+            sgr_bg(out, a->theme.face);
             str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
+            sgr_fg(out, a->theme.shadow);
+            str_puts(out, "\xe2\x96\x90");
         }
         sgr_reset(out);
     }
@@ -2299,26 +2050,28 @@ static void draw_menu(App *a, Str *out)
         return;
     content = boxw - 4;
     for (i = 0; i < boxh; i++) {
-        sgr_move(out, 1 + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
+        sgr_move(out, 2 + i, x);
         if (i == 0 || i == boxh - 1) {
             int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
+            sgr_bg(out, i == 0 ? a->theme.shadow : a->theme.face);
+            sgr_fg(out, i == 0 ? a->theme.light : a->theme.shadow);
+            for (j = 0; j < boxw; j++)
+                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
         } else {
             int idx = i - 1;
             const char *label = app_menu_item_label(group, idx);
             const char *key = app_menu_item_key(group, idx);
             bool selected = idx == a->menu_sel;
-            str_puts(out, "\xe2\x94\x82");
+            sgr_bg(out, a->theme.face);
+            sgr_fg(out, a->theme.light);
+            str_puts(out, "\xe2\x96\x8c");
+            sgr_bg(out, a->theme.face);
             str_putc(out, ' ');
             if (selected) {
                 sgr_bg(out, a->theme.accent_bg);
                 sgr_fg(out, a->theme.selection_fg);
             } else {
+                sgr_bg(out, a->theme.face);
                 sgr_fg(out, a->theme.fg);
             }
             draw_text(out, label, strlen(label), content - 9, false);
@@ -2334,13 +2087,11 @@ static void draw_menu(App *a, Str *out)
                 if (used < 9)
                     draw_spaces(out, 9 - used);
             }
-            if (selected) {
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-            }
+            sgr_reset(out);
+            sgr_bg(out, a->theme.face);
             str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
+            sgr_fg(out, a->theme.shadow);
+            str_puts(out, "\xe2\x96\x90");
         }
         sgr_reset(out);
     }
@@ -2359,6 +2110,7 @@ static void draw_chooser(App *a, Str *out)
     int y = (a->rows - boxh) / 2;
     int content = boxw - 4;
     int visible = SI_MAX(1, (boxh - 4) / 2);
+    char title[256];
     int i;
 
     if (boxw < 40 || boxh < 8)
@@ -2367,106 +2119,42 @@ static void draw_chooser(App *a, Str *out)
         a->chooser_scroll = a->chooser_sel;
     if (a->chooser_sel >= a->chooser_scroll + visible)
         a->chooser_scroll = a->chooser_sel - visible + 1;
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else {
-            str_puts(out, "\xe2\x94\x82");
-            if (i == 1) {
-                char title[256];
-                snprintf(title, sizeof(title), "SELECT DEFINITION: %s",
-                         a->chooser_word);
-                str_putc(out, ' ');
-                sgr_fg(out, a->theme.fg);
+    snprintf(title, sizeof(title), "SELECT DEFINITION: %s",
+             a->chooser_word);
+    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
+    for (i = 2; i < boxh - 2; i++) {
+        int slot = (i - 2) / 2;
+        int rowoff = (i - 2) % 2;
+        int idx = a->chooser_scroll + slot;
+        sgr_move(out, y + i, x + 2);
+        if (idx >= 0 && (size_t)idx < a->chooser_count) {
+            ChooserItem *ci = &a->chooser_items[idx];
+            Symbol *s = &a->project.syms[ci->sym_index];
+            bool selected = idx == a->chooser_sel;
+            sgr_bg(out, selected ? a->theme.accent_bg : a->theme.face);
+            sgr_fg(out, selected ? a->theme.selection_fg
+                                 : (rowoff == 0 ? a->theme.fg
+                                                : a->theme.dim));
+            if (selected)
                 sgr_bold(out);
-                draw_text(out, title, strlen(title), content, false);
-                {
-                    int used = utf8_text_width(title, strlen(title));
-                    if (used < content)
-                        draw_spaces(out, content - used);
-                }
-                str_putc(out, ' ');
-                sgr_reset(out);
-                sgr_bg(out, a->theme.panel_alt);
-                sgr_fg(out, a->theme.border);
-            } else if (i == boxh - 2) {
-                const char *hint = "Up/Down choose   Enter select   Esc cancel";
-                str_putc(out, ' ');
-                sgr_fg(out, a->theme.dim);
-                draw_text(out, hint, strlen(hint), content, false);
-                {
-                    int used = utf8_text_width(hint, strlen(hint));
-                    if (used < content)
-                        draw_spaces(out, content - used);
-                }
-                str_putc(out, ' ');
-                sgr_fg(out, a->theme.border);
+            if (rowoff == 0) {
+                char head[320];
+                snprintf(head, sizeof(head), "%c %s:%d  %s",
+                         selected ? '>' : ' ',
+                         a->project.files[s->file_index].rel,
+                         s->line, s->signature);
+                draw_text(out, head, strlen(head), content, true);
             } else {
-                int slot = (i - 2) / 2;
-                int rowoff = (i - 2) % 2;
-                int idx = a->chooser_scroll + slot;
-                str_putc(out, ' ');
-                if (idx >= 0 && (size_t)idx < a->chooser_count) {
-                    ChooserItem *ci = &a->chooser_items[idx];
-                    Symbol *s = &a->project.syms[ci->sym_index];
-                    bool selected = idx == a->chooser_sel;
-                    if (selected) {
-                        sgr_bg(out, a->theme.accent_bg);
-                        sgr_fg(out, a->theme.selection_fg);
-                    } else {
-                        sgr_fg(out, rowoff == 0 ? a->theme.fg
-                                                : a->theme.dim);
-                    }
-                    if (rowoff == 0) {
-                        char head[320];
-                        snprintf(head, sizeof(head), "%c %s:%d  %s",
-                                 selected ? '>' : ' ', 
-                                 a->project.files[s->file_index].rel,
-                                 s->line, s->signature);
-                        draw_text(out, head, strlen(head), content, false);
-                    } else {
-                        draw_text(out, ci->code, strlen(ci->code), content,
-                                  false);
-                    }
-                    if (selected) {
-                        sgr_reset(out);
-                        sgr_bg(out, a->theme.panel_alt);
-                        sgr_fg(out, a->theme.border);
-                    }
-                }
-                {
-                    int used = 0;
-                    if (idx >= 0 && (size_t)idx < a->chooser_count) {
-                        ChooserItem *ci = &a->chooser_items[idx];
-                        Symbol *s = &a->project.syms[ci->sym_index];
-                        if (rowoff == 0) {
-                            char head[320];
-                            snprintf(head, sizeof(head), "%c %s:%d  %s",
-                                     idx == a->chooser_sel ? '>' : ' ',
-                                     a->project.files[s->file_index].rel,
-                                     s->line, s->signature);
-                            used = utf8_text_width(head, strlen(head));
-                        } else {
-                            used = utf8_text_width(ci->code,
-                                                   strlen(ci->code));
-                        }
-                    }
-                    if (used < content)
-                        draw_spaces(out, content - used);
-                }
-                str_putc(out, ' ');
+                draw_text(out, ci->code, strlen(ci->code), content, true);
             }
-            str_puts(out, "\xe2\x94\x82");
+        } else {
+            fill_cells(out, a->theme.face, content);
         }
         sgr_reset(out);
     }
+    dialog_text_row(a, out, x + 2, y + boxh - 2, content,
+                    "Up/Down choose   Enter select   Esc cancel",
+                    a->theme.dim);
     a->show_cursor = false;
 }
 
@@ -2491,14 +2179,12 @@ static void draw_completion(App *a, Str *out)
     inner = w - 2;
     for (i = 0; i < h; i++) {
         sgr_move(out, y + i, x);
-        sgr_bg(out, t->panel_alt);
-        sgr_fg(out, t->border);
         if (i == 0 || i == h - 1) {
             int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < inner; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
+            sgr_bg(out, i == 0 ? t->shadow : t->face);
+            sgr_fg(out, i == 0 ? t->light : t->shadow);
+            for (j = 0; j < w; j++)
+                str_puts(out, i == 0 ? "\xe2\x96\x80" : "\xe2\x96\x84");
             sgr_reset(out);
             continue;
         }
@@ -2508,12 +2194,14 @@ static void draw_completion(App *a, Str *out)
             int name_w = a->comp_name_w;
             bool selected = idx >= 0 && (size_t)idx < a->comp_count &&
                             idx == a->comp_sel;
-            str_puts(out, "\xe2\x94\x82");
+            sgr_bg(out, t->face);
+            sgr_fg(out, t->light);
+            str_puts(out, "\xe2\x96\x8c");
             if (selected) {
                 sgr_bg(out, t->accent_bg);
                 sgr_fg(out, t->selection_fg);
             } else {
-                sgr_bg(out, t->panel_alt);
+                sgr_bg(out, t->face);
                 sgr_fg(out, t->fg);
             }
             str_putc(out, ' ');
@@ -2540,11 +2228,11 @@ static void draw_completion(App *a, Str *out)
             }
             str_putc(out, ' ');
             sgr_reset(out);
-            sgr_bg(out, t->panel_alt);
-            sgr_fg(out, t->border);
-            str_puts(out, "\xe2\x94\x82");
+            sgr_bg(out, t->face);
+            sgr_fg(out, t->shadow);
+            str_puts(out, "\xe2\x96\x90");
+            sgr_reset(out);
         }
-        sgr_reset(out);
     }
 }
 
@@ -2605,53 +2293,22 @@ static void draw_help(App *a, Str *out)
     x = (a->cols - boxw) / 2;
     y = (a->rows - boxh) / 2;
 
-    for (r = 0; r < boxh; r++) {
-        sgr_move(out, y + r, x);
-        sgr_bg(out, a->theme.panel_alt);
-        sgr_fg(out, a->theme.border);
-        if (r == 0 || r == boxh - 1) {
-            str_puts(out, r == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (c = 0; c < SI_HELP_COLS; c++) {
-                int j;
-                for (j = 0; j < col_w; j++)
-                    str_puts(out, "\xe2\x94\x80");
-                if (c < SI_HELP_COLS - 1)
-                    str_puts(out, r == 0 ? "\xe2\x94\xac" : "\xe2\x94\xb4");
-            }
-            str_puts(out, r == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else if (r == 1) {
-            str_puts(out, "\xe2\x94\x82");
+    draw_window_frame(a, out, x, y, boxw, boxh, "SI-C HELP", true);
+    sgr_move(out, y + 2, x + 1);
+    fill_cells(out, a->theme.shadow, boxw - 2);
+    for (r = 0; r < SI_HELP_ROWS; r++) {
+        sgr_move(out, y + 3 + r, x + 1);
+        for (c = 0; c < SI_HELP_COLS; c++) {
+            int li = r * SI_HELP_COLS + c;
+            int cell = col_w - 1;
+            sgr_bg(out, a->theme.face);
             sgr_fg(out, a->theme.fg);
-            sgr_bold(out);
-            draw_center(out, "SI-C HELP", boxw - 2);
-            sgr_reset(out);
-            sgr_bg(out, a->theme.panel_alt);
-            sgr_fg(out, a->theme.border);
-            str_puts(out, "\xe2\x94\x82");
-        } else if (r == 2) {
-            str_puts(out, "\xe2\x94\x9c");
-            for (c = 0; c < SI_HELP_COLS; c++) {
-                int j;
-                for (j = 0; j < col_w; j++)
-                    str_puts(out, "\xe2\x94\x80");
-                if (c < SI_HELP_COLS - 1)
-                    str_puts(out, "\xe2\x94\xbc");
-            }
-            str_puts(out, "\xe2\x94\xa4");
-        } else {
-            int row = r - 3;
-            str_puts(out, "\xe2\x94\x82");
-            for (c = 0; c < SI_HELP_COLS; c++) {
-                int li = row * SI_HELP_COLS + c;
-                int cell = col_w - 1;
-                int used;
-                str_putc(out, ' ');
-                sgr_fg(out, a->theme.fg);
-                used = draw_text(out, help_lines[li],
-                                 strlen(help_lines[li]), cell, false);
-                if (used < cell)
-                    draw_spaces(out, cell - used);
-                sgr_fg(out, a->theme.border);
+            str_putc(out, ' ');
+            draw_text(out, help_lines[li], strlen(help_lines[li]), cell,
+                      true);
+            if (c < SI_HELP_COLS - 1) {
+                sgr_bg(out, a->theme.face);
+                sgr_fg(out, a->theme.shadow);
                 str_puts(out, "\xe2\x94\x82");
             }
         }
@@ -2675,7 +2332,7 @@ static void draw_splash(App *a, Str *out, int row)
     };
     int start = a->content_height / 2 - 2;
     int li = row - start;
-    sgr_bg(out, a->theme.bg);
+    sgr_bg(out, a->theme.panel);
     sgr_fg(out, li >= 0 && li < (int)SI_ARRAY_LEN(lines)
                     ? (li == 0 ? a->theme.fg : a->theme.dim)
                     : a->theme.dim);
@@ -2692,15 +2349,20 @@ static void draw_splash(App *a, Str *out, int row)
 static void draw_divider(App *a, Str *out, int width, const char *label,
                          bool focused)
 {
+    const Theme *t = &a->theme;
     int used = utf8_text_width(label, strlen(label));
     int i;
-    sgr_bg(out, focused ? a->theme.accent_bg : a->theme.panel_alt);
-    sgr_fg(out, focused ? a->theme.selection_fg : a->theme.dim);
+    if (used > width)
+        used = width;
+    sgr_bg(out, focused ? t->title_bg : t->face);
+    sgr_fg(out, focused ? t->title_fg : t->fg);
     if (focused)
         sgr_bold(out);
-    draw_text(out, label, strlen(label), width, false);
+    draw_text(out, label, strlen(label), used, false);
+    sgr_bg(out, t->shadow);
+    sgr_fg(out, t->light);
     for (i = used; i < width; i++)
-        str_puts(out, "\xe2\x94\x80");
+        str_puts(out, "\xe2\x96\x84"); /* top half shadow, lower half light */
     sgr_reset(out);
 }
 
@@ -2802,7 +2464,7 @@ static void draw_info(App *a, Str *out, int row)
         draw_code_range(a, out, ib, line - 1, text_w, 0, false, true,
                         a->info_def_file, line == a->info_def_line);
     } else {
-        sgr_bg(out, t->bg);
+        sgr_bg(out, t->panel);
         draw_spaces(out, text_w);
         sgr_reset(out);
     }
@@ -2816,8 +2478,13 @@ static void draw_content(App *a, Str *out)
 
     for (row = 0; row < a->content_height; row++) {
         sgr_move(out, a->content_top + row, 0);
-        draw_outline_row(a, out, row);
-        sep_cell(out, a);
+        if (a->lw > 0) {
+            draw_outline_row(a, out, row);
+            sep_cell(out, a);
+        } else {
+            /* Maximized editor starts after the left window frame. */
+            sgr_move(out, a->content_top + row, 1);
+        }
 
         if (row < a->top_h) {
             if (!b) {
@@ -2920,6 +2587,71 @@ static void draw_content(App *a, Str *out)
             sgr_reset(out);
         }
     }
+}
+
+static void draw_content_frame(App *a, Str *out)
+{
+    const Theme *t = &a->theme;
+    int top_hi = a->content_top - 3;
+    int top_face = a->content_top - 2;
+    int bottom_face = a->content_top + a->content_height;
+    int bottom_shadow = bottom_face + 1;
+    int row;
+
+    if (a->too_small || a->cols < 4)
+        return;
+    /* Two-row raised top frame: a full white highlight row over a
+     * full gray face row. */
+    sgr_move(out, top_hi, 0);
+    fill_cells(out, t->light, a->cols);
+    sgr_move(out, top_face, 0);
+    fill_cells(out, t->face, a->cols);
+    /* Two-row bottom frame: gray face over a full dark shadow row. */
+    sgr_move(out, bottom_face, 0);
+    fill_cells(out, t->face, a->cols);
+    sgr_move(out, bottom_shadow, 0);
+    fill_cells(out, t->shadow, a->cols);
+    sgr_reset(out);
+    /* Left/right window edges across the title and client rows. */
+    for (row = a->content_top - 1; row < bottom_face; row++) {
+        sgr_move(out, row, 0);
+        sgr_bg(out, t->face);
+        sgr_fg(out, t->light);
+        str_puts(out, "\xe2\x96\x8c"); /* left half block */
+        sgr_move(out, row, a->cols - 1);
+        sgr_bg(out, t->face);
+        sgr_fg(out, t->shadow);
+        str_puts(out, "\xe2\x96\x90"); /* right half block */
+    }
+    sgr_reset(out);
+}
+
+static void draw_minimized(App *a, Str *out)
+{
+    const Theme *t = &a->theme;
+    int w = SI_MIN(54, a->cols - 4);
+    int h = 7;
+    int x = (a->cols - w) / 2;
+    int y = (a->rows - h) / 2;
+    int row;
+
+    for (row = 0; row < a->rows; row++) {
+        sgr_move(out, row, 0);
+        fill_cells(out, t->bg, a->cols);
+    }
+    draw_title(a, out);
+    if (w >= 30 && h < a->rows) {
+        draw_window_frame(a, out, x, y, w, h, "SI-C - MINIMIZED", true);
+        dialog_text_row(a, out, x + 2, y + 2, w - 4, "Window minimized.",
+                        t->fg);
+        dialog_text_row(a, out, x + 2, y + 3, w - 4,
+                        "Click anywhere or press any key to restore.",
+                        t->dim);
+        dialog_text_row(a, out, x + 2, y + 5, w - 4,
+                        "The editor and project are still open.", t->dim);
+    }
+    sgr_reset(out);
+    a->show_cursor = false;
 }
 
 static void draw_too_small(App *a, Str *out)
@@ -3084,94 +2816,55 @@ static void draw_compile(App *a, Str *out)
     a->compile_popup_h = boxh;
     a->compile_visible_rows = out_rows;
 
-    for (i = 0; i < boxh; i++) {
-        sgr_move(out, y + i, x);
-        sgr_bg(out, t->panel_alt);
-        sgr_fg(out, t->border);
-        if (i == 0 || i == boxh - 1) {
-            int j;
-            str_puts(out, i == 0 ? "\xe2\x94\x8c" : "\xe2\x94\x94");
-            for (j = 0; j < boxw - 2; j++)
-                str_puts(out, "\xe2\x94\x80");
-            str_puts(out, i == 0 ? "\xe2\x94\x90" : "\xe2\x94\x98");
-        } else if (i == 1) {
-            char title[256];
-            int used;
-            snprintf(title, sizeof(title), "COMPILE PROJECT  [%s]",
-                     a->compile_status[0] ? a->compile_status : "FAILED");
-            used = utf8_text_width(title, strlen(title));
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            sgr_bold(out);
-            sgr_fg(out, compile_status_color(a));
-            draw_text(out, title, strlen(title), text_w, false);
-            if (used < text_w)
-                draw_spaces(out, text_w - used);
-            sgr_reset(out);
-            sgr_bg(out, t->panel_alt);
-            sgr_fg(out, t->border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
-        } else if (i == 2) {
-            char cmd[1400];
-            int used;
-            snprintf(cmd, sizeof(cmd), "$ %s", a->compile_cmd);
-            used = utf8_text_width(cmd, strlen(cmd));
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            sgr_fg(out, t->dim);
-            draw_text(out, cmd, strlen(cmd), text_w, true);
-            if (used < text_w)
-                draw_spaces(out, text_w - used);
-            sgr_fg(out, t->border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
-        } else if (i == boxh - 2) {
-            char foot[256];
-            int used;
-            if (a->compile_running) {
-                snprintf(foot, sizeof(foot),
-                         "Esc cancel   Up/Down PgUp/PgDn scroll   working...");
-            } else if (a->compile_exit >= 0) {
-                snprintf(foot, sizeof(foot),
-                         "Enter/Esc close   Up/Down PgUp/PgDn scroll   exit %d",
-                         a->compile_exit);
-            } else {
-                snprintf(foot, sizeof(foot),
-                         "Enter/Esc close   Up/Down PgUp/PgDn scroll");
-            }
-            used = utf8_text_width(foot, strlen(foot));
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            sgr_fg(out, t->dim);
-            draw_text(out, foot, strlen(foot), text_w, false);
-            if (used < text_w)
-                draw_spaces(out, text_w - used);
-            sgr_fg(out, t->border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
+    draw_window_frame(a, out, x, y, boxw, boxh, "COMPILE PROJECT", true);
+    if (boxw >= 52) {
+        char tag[80];
+        int used;
+        snprintf(tag, sizeof(tag), "[%s]",
+                 a->compile_status[0] ? a->compile_status : "FAILED");
+        used = utf8_text_width(tag, strlen(tag));
+        sgr_move(out, y + 1, x + boxw - 2 - used - 1);
+        sgr_bg(out, t->title_bg);
+        sgr_fg(out, compile_status_color(a));
+        sgr_bold(out);
+        draw_text(out, tag, strlen(tag), used, false);
+        sgr_reset(out);
+    }
+    {
+        char cmd[1400];
+        snprintf(cmd, sizeof(cmd), "$ %s", a->compile_cmd);
+        dialog_text_row(a, out, x + 2, y + 2, text_w, cmd, t->dim);
+    }
+    for (i = 3; i < boxh - 2; i++) {
+        int idx = a->compile_scroll + (i - 3);
+        sgr_move(out, y + i, x + 2);
+        sgr_bg(out, t->face);
+        if (idx >= 0 && (size_t)idx < count) {
+            CompileRow *r = &rows[idx];
+            const char *p = a->compile_log.data
+                                ? a->compile_log.data + r->start
+                                : "";
+            sgr_fg(out, t->fg);
+            draw_text(out, p, r->len, text_w, true);
         } else {
-            int idx = a->compile_scroll + (i - 3);
-            str_puts(out, "\xe2\x94\x82");
-            str_putc(out, ' ');
-            if (idx >= 0 && (size_t)idx < count) {
-                CompileRow *r = &rows[idx];
-                const char *p = a->compile_log.data
-                                    ? a->compile_log.data + r->start
-                                    : "";
-                int used = utf8_text_width(p, r->len);
-                sgr_fg(out, t->fg);
-                draw_text(out, p, r->len, text_w, false);
-                if (used < text_w)
-                    draw_spaces(out, text_w - used);
-            } else {
-                draw_spaces(out, text_w);
-            }
-            sgr_fg(out, t->border);
-            str_putc(out, ' ');
-            str_puts(out, "\xe2\x94\x82");
+            fill_cells(out, t->face, text_w);
         }
         sgr_reset(out);
+    }
+    {
+        char foot[256];
+        if (a->compile_running) {
+            snprintf(foot, sizeof(foot),
+                     "Esc cancel   Up/Down PgUp/PgDn scroll   working...");
+        } else if (a->compile_exit >= 0) {
+            snprintf(foot, sizeof(foot),
+                     "Enter/Esc close   Up/Down PgUp/PgDn scroll   exit %d",
+                     a->compile_exit);
+        } else {
+            snprintf(foot, sizeof(foot),
+                     "Enter/Esc close   Up/Down PgUp/PgDn scroll");
+        }
+        dialog_text_row(a, out, x + 2, y + boxh - 2, text_w, foot, t->dim);
     }
     free(rows);
     a->show_cursor = false;
@@ -3192,11 +2885,15 @@ void app_render(App *a)
 
     if (a->too_small) {
         draw_too_small(a, &out);
+    } else if (a->minimized) {
+        draw_minimized(a, &out);
     } else {
         sgr_move(&out, 0, 0);
         draw_title(a, &out);
+        draw_menubar(a, &out);
         draw_header(a, &out);
         draw_content(a, &out);
+        draw_content_frame(a, &out);
         draw_hint(a, &out);
         draw_status(a, &out);
         if (a->comp_active)
@@ -3233,11 +2930,12 @@ void app_render(App *a)
         if (a->help)
             draw_help(a, &out);
     }
-    if (a->compile_active)
+    if (a->compile_active && !a->minimized)
         draw_compile(a, &out);
 
     {
         bool cursor_visible = a->show_cursor && !a->help &&
+                              !a->minimized &&
                               !a->chooser_active && !a->menu_active &&
                               !a->dir_active && !a->relation_building &&
                               !a->relation_ready_prompt &&

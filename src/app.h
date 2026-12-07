@@ -44,6 +44,7 @@ typedef struct {
     const char *name;
     int colors; /* 16 or 256 */
     int bg;
+    int face;   /* window/button face (Win95 gray) */
     int panel;
     int panel_alt;
     int current;
@@ -53,8 +54,23 @@ typedef struct {
     int fg;
     int dim;
     int selection_fg;
+    int light;  /* top/left bevel highlight */
+    int shadow; /* bottom/right bevel shadow */
+    int title_bg;
+    int title_fg;
+    int title_inactive_bg;
+    int title_inactive_fg;
     int syn[11];
 } Theme;
+
+typedef enum {
+    PRESS_NONE = 0,
+    PRESS_MENU_TAB,
+    PRESS_MENU_ITEM,
+    PRESS_CONTEXT_ITEM,
+    PRESS_PROMPT_BUTTON,
+    PRESS_TITLE_BUTTON
+} PressKind;
 
 typedef struct {
     char *label;
@@ -267,6 +283,13 @@ typedef struct {
     bool context_menu_copy;
     bool context_menu_paste;
 
+    PressKind press_kind;
+    int press_arg;
+    int press_arg2;
+    int press_x;
+    int press_y;
+    bool press_inside;
+
     NavLoc *back;
     size_t nback;
     size_t cback;
@@ -290,6 +313,8 @@ typedef struct {
     bool help;
     bool too_small;
     bool view_stale;
+    bool minimized;
+    bool maximized;
 
     Theme theme;
     int rows;
@@ -373,6 +398,9 @@ void app_render(App *a);
 void app_use_theme(App *a, const char *name);
 void app_handle_key_event(App *a, int code, const char *text);
 void app_handle_mouse_event(App *a, int x, int y, int button, bool release);
+bool app_prompt_button_rect(App *a, int index, int *x, int *y, int *w,
+                            int *h);
+const char *app_prompt_button_label(App *a, int index);
 
 void app_completion_close(App *a);
 void app_completion_update(App *a);

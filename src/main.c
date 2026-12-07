@@ -26,7 +26,7 @@ static void usage(FILE *out)
             "  --symbols[=PATTERN]  list symbols (case-insensitive substring)\n"
             "  --refs=NAME          list references to NAME, then exit\n"
             "  --search=TEXT        search project text, then exit\n"
-            "  --theme=NAME         dark (default) or light\n"
+            "  --theme=NAME         win95 (default), dark, or light\n"
             "  --version            print version\n"
             "  --help               show this help\n\n"
             "Interactive keys:\n"
@@ -90,8 +90,10 @@ static int parse_args(int argc, char **argv, RunMode *mode, const char **path,
             return -1;
         }
     }
-    if (*theme && !str_ieq(*theme, "dark") && !str_ieq(*theme, "light")) {
-        fprintf(stderr, "si: invalid theme '%s' (use dark or light)\n", *theme);
+    if (*theme && !str_ieq(*theme, "dark") && !str_ieq(*theme, "light") &&
+        !str_ieq(*theme, "win95")) {
+        fprintf(stderr, "si: invalid theme '%s' (use win95, dark or light)\n",
+                *theme);
         return -1;
     }
     if (*mode == MODE_REFS && (!*pattern || !**pattern)) {
