@@ -140,34 +140,34 @@ static Theme make_theme(const char *name)
         t.syn[HL_LOCAL] = 117;
     } else {
         t.name = "win95";
-        t.bg = 250;
-        t.face = 250;
-        t.panel = 255;
-        t.panel_alt = 254;
-        t.current = 254;
-        t.status_bg = 250;
+        t.bg = 16;      /* black desktop / client */
+        t.face = 16;    /* black window and button face */
+        t.panel = 16;   /* editor, lists, info */
+        t.panel_alt = 235;
+        t.current = 237;
+        t.status_bg = 16;
         t.accent_bg = 18;
         t.border = 240;
-        t.fg = 16;
-        t.dim = 240;
+        t.fg = 252;
+        t.dim = 244;
         t.selection_fg = 255;
         t.light = 255;
         t.shadow = 240;
         t.title_bg = 18;
         t.title_fg = 255;
-        t.title_inactive_bg = 250;
-        t.title_inactive_fg = 240;
-        t.syn[HL_NORMAL] = 16;
-        t.syn[HL_COMMENT] = 28;
-        t.syn[HL_STRING] = 124;
-        t.syn[HL_NUMBER] = 20;
-        t.syn[HL_KEYWORD] = 18;
-        t.syn[HL_TYPE] = 22;
-        t.syn[HL_PREPROC] = 90;
-        t.syn[HL_FUNC] = 17;
-        t.syn[HL_OP] = 240;
-        t.syn[HL_GLOBAL] = 124;
-        t.syn[HL_LOCAL] = 24;
+        t.title_inactive_bg = 235;
+        t.title_inactive_fg = 244;
+        t.syn[HL_NORMAL] = 252;
+        t.syn[HL_COMMENT] = 244;
+        t.syn[HL_STRING] = 221;
+        t.syn[HL_NUMBER] = 215;
+        t.syn[HL_KEYWORD] = 81;
+        t.syn[HL_TYPE] = 114;
+        t.syn[HL_PREPROC] = 176;
+        t.syn[HL_FUNC] = 75;
+        t.syn[HL_OP] = 250;
+        t.syn[HL_GLOBAL] = 196;
+        t.syn[HL_LOCAL] = 117;
     }
     return t;
 }
@@ -8270,17 +8270,21 @@ void app_use_theme(App *a, const char *name)
     a->theme = make_theme(name);
     a->theme.colors = term_color_mode();
     if (a->theme.colors < 256 && strcmp(a->theme.name, "win95") == 0) {
-        /* In the 16-color palette 250 maps to bright white, which would
-         * erase the difference between the window face and the client. */
-        a->theme.bg = 248;
-        a->theme.face = 248;
-        a->theme.status_bg = 248;
-        a->theme.title_inactive_bg = 248;
-        a->theme.current = 248;
-        a->theme.dim = 8;
+        /* 16-color fallback: black faces, gray current/selection rows,
+         * light bevels. */
+        a->theme.bg = 0;
+        a->theme.face = 0;
+        a->theme.panel = 0;
+        a->theme.panel_alt = 8;
+        a->theme.current = 8;
+        a->theme.status_bg = 0;
+        a->theme.title_inactive_bg = 8;
+        a->theme.fg = 15;
+        a->theme.dim = 7;
         a->theme.border = 8;
         a->theme.shadow = 8;
-        a->theme.title_inactive_fg = 8;
+        a->theme.light = 15;
+        a->theme.title_inactive_fg = 7;
     }
 }
 

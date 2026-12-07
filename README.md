@@ -77,8 +77,11 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   Quit (`Ctrl+Q`) remains in the **Help** menu.
 - **Variable highlighting**: `F8` highlights all occurrences of the current variable in the
   visible area and the CODE panel.
-- **Themes and mouse**: dark/light themes, SGR mouse click, drag selection, wheel, and four
-  draggable splitters.
+- **Windows 95 style UI**: black work areas, gray/white raised/inset bevels, navy title
+  bars, and 3D buttons that press in on mouse-down and execute on release. The original
+  dark/light color themes remain available.
+- **Themes and mouse**: `win95` (default), dark, and light themes; SGR mouse click, drag
+  selection, wheel, and four draggable splitters.
 - **Project cache**: `.si-index` stores files, symbols, call edges, and variable-use relations,
   validated by file size and mtime to avoid repeated indexing.
 - **Recent projects**: launched without arguments, shows a list of recently opened/created
@@ -90,23 +93,27 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 ## Interface
 
 ```text
- SI-C  demo  [main.c]
- FILE OUTLINE              │ main.c                      │ PROJECT FILES (3)
- macro  GREETING        L4 │  1 │ #include <stdio.h>      │> main.c
- struct Point           L6 │  2 │ #include "util.h"       │  util.c
- typedef Point          L9 │ ...│                         │  util.h
- fn     helper         L11 │ 18 │     Point p = {1, 2};   │
- fn     main           L16 │ 19 │     printf(...);        │
- var    global_counter L23 │ 20 │     return add(...);    │
-                           │ CODE  p  main.c:18 ─────────│ CALL FLOW  helper ─────
-                           │ 17 │ {                      │ static int helper  main.c:11
-                           │ 18 │     Point p = {1, 2};   │ CALLERS (1)
-                           │ 19 │     printf(...);        │ ↳ int main(void)   main.c:16
-                           │ 20 │     return add(...);    │
+ SI-C - demo  [main.c]                                   _  □  ×
+ Project  Navigate  Compile  Format  Help
+ FILE OUTLINE             ▐ main.c                     ▐ PROJECT FILES (3)
+ macro  GREETING       L4 ▐  1 │ #include <stdio.h>    ▐> main.c
+ struct Point          L6 ▐  2 │ #include "util.h"     ▐  util.c
+ typedef Point         L9 ▐ ...│                       ▐  util.h
+ fn     helper        L11 ▐ 18 │     Point p = {1, 2}; ▐
+ fn     main          L16 ▐ 19 │     printf(...);      ▐
+ var    global_counter L23▐ 20 │     return add(...);  ▐
+                          ▐ CODE  p  main.c:18 ▄▄▄▄▄▄▄▄▐ CALL FLOW  helper ▄▄▄▄▄
+                          ▐ 17 │ {                     ▐ static int helper  main.c:11
+                          ▐ 18 │     Point p = {1, 2}; ▐ CALLERS (1)
+                          ▐ 19 │     printf(...);      ▐ ↳ int main(void)   main.c:16
+                          ▐ 20 │     return add(...);  ▐
  F2 outline  ^F3 flow  ^F4 editor  F3 next  F4 prev  F7 files  ^R context  ^F find  ^S save  F1 help
  Ln 18, Col 11  saved  fn:main
 ```
 
+The content area is framed by a two-row Win95-style bevel: a white highlight row plus a
+gray face row on top, and a gray face row plus a dark shadow row on the bottom, with
+`▌`/`▐` side edges. The five panes keep their own title bars and 3D dividers inside it.
 All four splitters can be dragged with the mouse: left column/editor, editor/right column,
 editor/CODE, and file list/CALL FLOW. Hovering over a splitter shows `↔` / `↕` handles and
 the current ratio.
@@ -195,7 +202,7 @@ or quick checks:
 ./si --symbols=main .
 ./si --refs=vec_push .
 ./si --search="VEC_OK" .
-./si --theme=light .
+./si --theme=win95 .
 ```
 
 | Option | Purpose |
@@ -205,7 +212,7 @@ or quick checks:
 | `--symbols[=PATTERN]` | List symbols, with case-insensitive substring filtering |
 | `--refs=NAME` | List references to `NAME` |
 | `--search=TEXT` | Search project text |
-| `--theme=dark\|light` | Select the dark or light theme |
+| `--theme=win95\|dark\|light` | Select the UI theme (win95 is the default) |
 | `--version` | Print the version |
 | `--help` | Show command-line help |
 
@@ -378,7 +385,8 @@ and `Press Alt/Option+R to build call/variable tables`; it does not rebuild sile
 - **Global variables and enum constants are red; function locals/parameters are light blue**.
 - Locals are approximated with function-level scope; locals take precedence when names
   collide.
-- Light theme is available via `SI_THEME=light` / `--theme=light`.
+- The default Windows 95 theme is available via `SI_THEME=win95` / `--theme=win95`;
+  `light` and `dark` remain available.
 - 256-color terminals show the full palette; 16-color terminals degrade automatically.
 
 ### Code formatting
@@ -421,6 +429,12 @@ Format: [c] current file  [a] all files  [Esc] cancel
 
 ### Mouse and editing
 
+- Menu items, title-bar controls, and dialog buttons show a pressed state while the mouse
+  button is held and execute only when released over the same control; releasing elsewhere
+  cancels the action.
+- The title-bar `_` button minimizes to a small Win95 window; click anywhere or press any
+  key to restore. `□` maximizes the editor (hides the side panes and CODE pane); the button
+  becomes `❐` and clicking it restores the five-pane layout.
 - Click any panel to focus it; click again to open a file/jump to a symbol.
 - Completion list: single-click selects, double-click accepts, the wheel scrolls; clicking
   outside the list closes it.
