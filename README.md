@@ -50,8 +50,8 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 - **Global variable usage table**: shows which functions use a global variable and where.
 - **Symbol source preview**: the CODE panel shows the original source at the definition with
   line numbers and syntax highlighting.
-- **Editing**: UTF-8, undo/redo, auto-indent, Tab-to-spaces, find, mouse drag selection,
-  `Ctrl+C` / `Ctrl+V`, and the OSC52 terminal clipboard.
+- **Editing**: UTF-8, undo/redo, auto-indent, Tab-to-spaces, find, select-all,
+  mouse drag selection, `Ctrl+C` / `Ctrl+V`, and the OSC52 terminal clipboard.
 - **Variable completion**: typing an identifier automatically lists the current function's
   locals/parameters, globals, functions, macros, types, and keywords; typing `.` / `->` lists
   struct/class members and supports chained access; typing `::` lists a class's static members,
@@ -259,7 +259,7 @@ or quick checks:
 | Key | Action |
 | --- | --- |
 | `Ctrl+S` | Save the current file |
-| `Ctrl+A` | Save all files |
+| `Ctrl+A` | Select all text in the editor |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+F` | Find in file / find next |
 | `F3` | Find next using the last search (current file) |
@@ -270,7 +270,7 @@ or quick checks:
 | `Ctrl+K` / `Ctrl+U` | Delete to end of line / delete to start of line |
 | `Ctrl+←/→` | Move by word |
 | `Ctrl+Home/End` | Start / end of file |
-| Mouse drag + `Ctrl+C/V` | Select text, copy, paste |
+| `Ctrl+A` / mouse drag + `Ctrl+C/V` | Select all, select text, copy, paste |
 | Mouse wheel / `PgUp` / `PgDn` | Scroll the CODE panel or lists |
 
 ### Completion list
@@ -440,8 +440,9 @@ Format: [c] current file  [a] all files  [Esc] cancel
   outside the list closes it.
 - Right-click in the editor opens the Copy/Paste menu; right-click elsewhere opens the
   main menu.
-- Drag to select text, `Ctrl+C` to copy, `Ctrl+V` to paste; copying also writes to the
-  OSC52 system clipboard.
+- Drag to select text, `Ctrl+A` to select the whole file (the editor pane is
+  painted in the selection color), `Ctrl+C` to copy, `Ctrl+V` to paste; copying
+  also writes to the OSC52 system clipboard.
 - All four splitters are draggable; hovering shows handles and the ratio.
 - For the terminal's own text selection, hold `Shift` while dragging (common behavior in
   GNOME Terminal and others).
@@ -484,7 +485,7 @@ Results:
 ```text
 test_core: 364 checks, 0 failures
 test_keys:  32 checks, 0 failures
-ui_smoke:  374 checks, 0 failures
+ui_smoke:  402 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this

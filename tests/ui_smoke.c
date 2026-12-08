@@ -386,10 +386,27 @@ int main(int argc, char **argv)
           "clipboard content");
     {
         size_t old_len = app_buffer(&a)->len;
+        free(a.clipboard);
+        a.clipboard = xstrdup("Z");
+        a.clipboard_len = 1;
         app_handle_key_event(&a, 22, NULL); /* Ctrl+V */
-        check(app_buffer(&a)->len == old_len + 5, "selection pasted");
+        check(app_buffer(&a)->len == old_len - 4,
+              "paste replaces selection");
+        check(!a.has_selection, "paste clears selection");
         app_handle_key_event(&a, 26, NULL); /* Ctrl+Z */
         check(!buf_is_dirty(app_buffer(&a)), "paste undone");
+    }
+    {
+        size_t old_len = app_buffer(&a)->len;
+        free(a.clipboard);
+        a.clipboard = xstrdup("Z");
+        a.clipboard_len = 1;
+        app_handle_key_event(&a, KEY_RIGHT, NULL); /* clear selection */
+        check(!a.has_selection, "arrow clears selection");
+        app_handle_key_event(&a, 22, NULL); /* Ctrl+V */
+        check(app_buffer(&a)->len == old_len + 1, "paste inserts at cursor");
+        app_handle_key_event(&a, 26, NULL); /* Ctrl+Z */
+        check(!buf_is_dirty(app_buffer(&a)), "paste insert undone");
     }
     {
         int cx = a.lw + 1 + a.gutter_w + 4;
@@ -1341,8 +1358,25 @@ int main(int argc, char **argv)
     key(&a, 8, NULL); /* Ctrl+H */
     check(a.help, "Ctrl+H help");
     key(&a, KEY_ESC, NULL);
-    key(&a, 1, NULL); /* Ctrl+A */
-    check(!a.prompt, "Ctrl+A save all");
+    key(&a, KEY_F7, NULL);
+    check(a.focus == FOCUS_PROJECT, "F7 focuses project files");
+    {
+        Buffer *ab = app_buffer(&a);
+        size_t full_len = ab->len;
+        key(&a, 1, NULL); /* Ctrl+A */
+        check(a.focus == FOCUS_EDITOR, "Ctrl+A focuses editor");
+        check(a.has_selection && a.sel_buf == a.active &&
+              a.sel_anchor == 0 && a.sel_cursor == (int)full_len,
+              "Ctrl+A selects all");
+        check(strstr(a.status, "Selected whole file") != NULL,
+              "select all status message");
+        app_render(&a); /* full-selection background across the editor */
+        key(&a, 3, NULL); /* Ctrl+C */
+        check(a.clipboard_len == full_len, "select all copies whole file");
+        check(a.clipboard &&
+              memcmp(a.clipboard, ab->data, full_len) == 0,
+              "clipboard holds whole file");
+    }
 
     key(&a, KEY_ALT_CHAR, "m");
     key(&a, KEY_ENTER, NULL); /* Open Project Directory... */

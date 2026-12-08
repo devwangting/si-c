@@ -334,7 +334,8 @@ static bool code_highlight_allowed(const HlSpan *spans, int ns,
 
 static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
                             int scroll, bool current, bool semantic,
-                            int semantic_file, bool definition_line)
+                            int semantic_file, bool definition_line,
+                            bool full_selection)
 {
     HlSpan spans[1024];
     int ns;
@@ -350,11 +351,16 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
     int hend[256];
     int nh = 0;
     int hi = 0;
-    bool sel_active = current && a->has_selection && a->sel_buf == a->active;
+    bool sel_active = full_selection ||
+                      (current && a->has_selection &&
+                       a->sel_buf == a->active);
     int sel_lo = 0;
     int sel_hi = 0;
 
-    if (sel_active) {
+    if (full_selection) {
+        sel_lo = 0;
+        sel_hi = (int)b->len;
+    } else if (sel_active) {
         if (a->sel_anchor <= a->sel_cursor) {
             sel_lo = a->sel_anchor;
             sel_hi = a->sel_cursor;
@@ -431,8 +437,10 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
             }
         }
     }
-    sgr_bg(out, current ? a->theme.current : a->theme.panel);
-    sgr_fg(out, a->theme.syn[HL_NORMAL]);
+    sgr_bg(out, full_selection ? a->theme.accent_bg :
+                   (current ? a->theme.current : a->theme.panel));
+    sgr_fg(out, full_selection ? a->theme.selection_fg :
+                   a->theme.syn[HL_NORMAL]);
 
     while (i < end && printed < width) {
         uint32_t cp;
@@ -532,20 +540,24 @@ static void draw_code_range(App *a, Str *out, Buffer *b, int line, int width,
         i += (size_t)n;
     }
     if (printed < width) {
-        /* Do not let a match/highlight/selection background pad the rest
-         * of the row (and, in the CODE pane, bleed into CALL FLOW). */
-        sgr_bg(out, current ? a->theme.current : a->theme.panel);
-        sgr_fg(out, a->theme.syn[cur_kind]);
+        /* Normally do not let a match/highlight/selection background pad the
+         * rest of the row; a full-file selection is the exception and covers
+         * the whole editor width. */
+        sgr_bg(out, full_selection ? a->theme.accent_bg :
+                       (current ? a->theme.current : a->theme.panel));
+        sgr_fg(out, full_selection ? a->theme.selection_fg :
+                       a->theme.syn[cur_kind]);
         draw_spaces(out, width - printed);
     }
     sgr_reset(out);
 }
 
-static void draw_code(App *a, Str *out, Buffer *b, int line, int width)
+static void draw_code(App *a, Str *out, Buffer *b, int line, int width,
+                      bool full_selection)
 {
     bool current = line == buf_line_of_offset(b, (size_t)b->cursor);
     draw_code_range(a, out, b, line, width, b->scroll_col, current, true,
-                    a->active, false);
+                    a->active, false, full_selection);
 }
 
 static void draw_editor_row(App *a, Str *out, int row, int line)
@@ -553,29 +565,38 @@ static void draw_editor_row(App *a, Str *out, int row, int line)
     Buffer *b = app_buffer(a);
     const Theme *t = &a->theme;
     bool current = b && line == buf_line_of_offset(b, (size_t)b->cursor);
+    bool full_selection = b && a->has_selection &&
+                          a->sel_buf == a->active &&
+                          a->sel_anchor == 0 &&
+                          a->sel_cursor == (int)b->len;
     char num[32];
 
     (void)row;
     if (!b || line < 0 || (size_t)line >= buf_line_count(b)) {
-        sgr_bg(out, t->panel);
+        sgr_bg(out, full_selection ? t->accent_bg : t->panel);
+        if (full_selection)
+            sgr_fg(out, t->selection_fg);
         draw_spaces(out, a->cw);
         sgr_reset(out);
         return;
     }
-    sgr_bg(out, current ? t->current : t->face);
-    sgr_fg(out, current ? t->fg : t->dim);
-    if (current)
+    sgr_bg(out, full_selection ? t->accent_bg :
+                   (current ? t->current : t->face));
+    sgr_fg(out, full_selection ? t->selection_fg :
+                   (current ? t->fg : t->dim));
+    if (current && !full_selection)
         sgr_bold(out);
     snprintf(num, sizeof(num), "%*d", a->gutter_w, line + 1);
     draw_text(out, num, strlen(num), a->gutter_w, true);
     sgr_reset(out);
 
-    sgr_bg(out, current ? t->current : t->panel);
-    sgr_fg(out, t->border);
+    sgr_bg(out, full_selection ? t->accent_bg :
+                   (current ? t->current : t->panel));
+    sgr_fg(out, full_selection ? t->selection_fg : t->border);
     str_puts(out, " \xe2\x94\x82 ");
     sgr_reset(out);
 
-    draw_code(a, out, b, line, a->ed_w);
+    draw_code(a, out, b, line, a->ed_w, full_selection);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2228,7 +2249,7 @@ static const char *const help_lines[SI_HELP_ROWS * SI_HELP_COLS] = {
     "F1  Help",          "F2  Outline",       "F3  Find next",
     "F4  Find prev",     "F5  Reindex",       "F6  Format",
     "F7  Files",         "F8  Highlight",     "F9  Next file",
-    "F10 Back",          "F12 Definition",    "Ctrl+A Save all",
+    "F10 Back",          "F12 Definition",    "Ctrl+A Select all",
     "Ctrl+C Copy",       "Ctrl+D Delete",     "Ctrl+E End line",
     "Ctrl+F Find",       "Ctrl+F3 Flow",      "Ctrl+F4 Editor",
     "Ctrl+F5 Compile",   "Ctrl+F10 Fwd",      "Ctrl+G Goto line",
@@ -2446,7 +2467,7 @@ static void draw_info(App *a, Str *out, int row)
     sgr_reset(out);
     if (line <= a->info_def_end) {
         draw_code_range(a, out, ib, line - 1, text_w, 0, false, true,
-                        a->info_def_file, line == a->info_def_line);
+                        a->info_def_file, line == a->info_def_line, false);
     } else {
         sgr_bg(out, t->panel);
         draw_spaces(out, text_w);

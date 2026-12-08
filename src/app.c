@@ -936,6 +936,31 @@ static void app_clear_selection(App *a)
     a->sel_buf = -1;
 }
 
+static void editor_select_all(App *a)
+{
+    Buffer *b = app_buffer(a);
+
+    if (!b) {
+        app_set_status(a, "No active file");
+        return;
+    }
+    a->focus = FOCUS_EDITOR;
+    a->sel_buf = a->active;
+    a->sel_anchor = 0;
+    a->sel_cursor = (int)b->len;
+    a->selecting = false;
+    a->has_selection = b->len > 0;
+    b->cursor = (int)b->len;
+    b->goal_col = buf_visual_col(b, (size_t)b->cursor);
+    clear_find(a);
+    app_ensure_visible(a);
+    if (b->len == 0)
+        app_set_status(a, "File is empty");
+    else
+        app_set_status(a, "Selected whole file (%lu bytes)",
+                       (unsigned long)b->len);
+}
+
 static void insert_at_cursor(App *a, const char *text, size_t len)
 {
     Buffer *b = app_buffer(a);
@@ -1313,7 +1338,7 @@ static void copy_selection(App *a)
     size_t len;
 
     if (!b || !a->has_selection || a->sel_buf != a->active) {
-        app_set_status(a, "No selection - drag with the mouse first");
+        app_set_status(a, "No selection - drag the mouse or press Ctrl+A first");
         return;
     }
     selection_bounds(a, &lo, &hi);
@@ -1352,6 +1377,10 @@ static void copy_selection(App *a)
 static void paste_clipboard(App *a)
 {
     Buffer *b = app_buffer(a);
+    int lo = 0;
+    int hi = 0;
+    bool replace = false;
+
     if (!b) {
         app_set_status(a, "No active file");
         return;
@@ -1360,8 +1389,18 @@ static void paste_clipboard(App *a)
         app_set_status(a, "Clipboard is empty (select text, Ctrl+C)");
         return;
     }
-    app_clear_selection(a);
+    if (a->has_selection && a->sel_buf == a->active) {
+        selection_bounds(a, &lo, &hi);
+        if (lo < 0)
+            lo = 0;
+        if (hi > (int)b->len)
+            hi = (int)b->len;
+        replace = hi > lo;
+    }
     buf_undo_break(b);
+    if (replace)
+        delete_at_cursor(a, (size_t)lo, (size_t)(hi - lo));
+    app_clear_selection(a);
     insert_at_cursor(a, a->clipboard, a->clipboard_len);
     buf_undo_break(b);
     app_set_status(a, "Pasted %lu bytes", (unsigned long)a->clipboard_len);
@@ -6685,7 +6724,7 @@ static const char *const menu_labels[MENU_COUNT] = {
     "Compile Project"
 };
 static const char *const menu_keys[MENU_COUNT] = {
-    "Ctrl+O", "Ctrl+N", "F10", "Ctrl+F10", "F6", "Ctrl+S", "Ctrl+A",
+    "Ctrl+O", "Ctrl+N", "F10", "Ctrl+F10", "F6", "Ctrl+S", "",
     "Ctrl+H", "Ctrl+Q", "Ctrl+F5"
 };
 
@@ -7037,7 +7076,7 @@ static void app_handle_editor_key(App *a, KeyEvent *ev)
         word_forward(a);
         break;
     case 1: /* Ctrl+A */
-        editor_home(a);
+        editor_select_all(a);
         break;
     case 5: /* Ctrl+E */
         editor_end(a);
@@ -8036,6 +8075,10 @@ static void app_handle_key(App *a, KeyEvent *ev)
     }
     if (ev->code == KEY_NONE)
         return;
+    if (ev->code == 1) { /* Ctrl+A: select all in the editor */
+        editor_select_all(a);
+        return;
+    }
     if (ev->code == 3) { /* Ctrl+C */
         copy_selection(a);
         return;
@@ -8159,10 +8202,6 @@ static void app_handle_key(App *a, KeyEvent *ev)
     }
     if (ev->code == 19) { /* Ctrl+S */
         save_active(a);
-        return;
-    }
-    if (ev->code == 1) { /* Ctrl+A */
-        save_all(a);
         return;
     }
     if (ev->code == 14) { /* Ctrl+N */
