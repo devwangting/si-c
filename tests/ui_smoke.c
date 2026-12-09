@@ -720,6 +720,55 @@ int main(int argc, char **argv)
               "chooser selects both info and call flow");
         remove(tmp);
     }
+    {
+        /*
+         * Mouse wheel over the editor is passive scrolling.  Landing on a
+         * name that has several definitions must not open the auto
+         * definition chooser, otherwise the wheel can no longer scroll.
+         */
+        const char *tmp = "tests/fixtures/demo/wheel_tmp.c";
+        const char *src = "/* wheel scroll probe */\n"
+                          "int wheel_probe(void)\n"
+                          "{\n"
+                          "usage(1);\n"
+                          "return 0;\n"
+                          "}\n";
+        char *werr = NULL;
+        Buffer *wb;
+        int cx;
+        int cy;
+        check(file_write_atomic(tmp, src, strlen(src), &werr),
+              "write wheel fixture");
+        free(werr);
+        app_open_path(&a, "wheel_tmp.c", 1, false);
+        wb = app_buffer(&a);
+        check(wb && strcmp(wb->name, "wheel_tmp.c") == 0,
+              "wheel fixture opened");
+        if (wb) {
+            wb->cursor = 0;
+            wb->goal_col = 0;
+            wb->scroll_line = 0;
+            app_layout(&a);
+            cx = a.lw + 2;
+            cy = a.content_top + 1;
+            app_handle_mouse_event(&a, cx, cy, 65, false);
+            check(!a.chooser_active,
+                  "wheel does not open definition chooser");
+            check(strcmp(a.info_word, "usage") == 0,
+                  "wheel updates symbol info under cursor");
+            app_sync_callflow(&a);
+            check(!a.chooser_active,
+                  "wheel context sync does not open chooser");
+            app_handle_mouse_event(&a, cx, cy, 65, false);
+            check(!a.chooser_active && a.focus == FOCUS_EDITOR,
+                  "wheel keeps scrolling past duplicate symbol");
+        }
+        if (a.chooser_active)
+            key(&a, KEY_ESC, NULL);
+        remove(tmp);
+        app_open_path(&a, "main.c", 1, false);
+        b = app_buffer(&a);
+    }
 
     /* Completion: identifier candidates, accept, Esc, literals. */
     {

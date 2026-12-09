@@ -436,6 +436,10 @@ Format: [c] current file  [a] all files  [Esc] cancel
   key to restore. `□` maximizes the editor (hides the side panes and CODE pane); the button
   becomes `❐` and clicking it restores the five-pane layout.
 - Click any panel to focus it; click again to open a file/jump to a symbol.
+- The wheel scrolls the editor/lists under the pointer. Scrolling the editor never opens
+  the automatic definition chooser: when the cursor passes a name with several
+  definitions, the first one is shown until you explicitly request the chooser
+  (`Ctrl+R` or a click).
 - Completion list: single-click selects, double-click accepts, the wheel scrolls; clicking
   outside the list closes it.
 - Right-click in the editor opens the Copy/Paste menu; right-click elsewhere opens the
@@ -485,7 +489,7 @@ Results:
 ```text
 test_core: 364 checks, 0 failures
 test_keys:  32 checks, 0 failures
-ui_smoke:  402 checks, 0 failures
+ui_smoke:  408 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this

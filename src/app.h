@@ -173,6 +173,8 @@ typedef struct {
     char live_context_word[128];
     int pending_info_sym;
     char pending_info_word[128];
+    /* Mouse wheel browsing must not open the auto definition chooser. */
+    bool wheel_scrolling;
     long info_click_time;
     int info_click_x;
     int info_click_y;

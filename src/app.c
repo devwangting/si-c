@@ -4077,7 +4077,8 @@ void app_update_info(App *a)
         intlist_init(&choice);
         best = app_pick_symbol(a, word, member_access, &choice);
         if (choice.count > 1) {
-            if (app_completion_suppresses_word(a, word)) {
+            if (a->wheel_scrolling ||
+                app_completion_suppresses_word(a, word)) {
                 best = choice.items[0];
             } else {
                 app_chooser_open(a, &choice, word);
@@ -4695,7 +4696,8 @@ void app_show_context(App *a)
     intlist_init(&choice);
     best = app_pick_symbol(a, word, member_access, &choice);
     if (choice.count > 1) {
-        if (app_completion_suppresses_word(a, word)) {
+        if (a->wheel_scrolling ||
+            app_completion_suppresses_word(a, word)) {
             best = choice.items[0];
         } else {
             app_chooser_open(a, &choice, word);
@@ -7837,6 +7839,7 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
         } else if (x >= center_x && x < right_x) {
             if (row < a->top_h) {
                 a->focus = FOCUS_EDITOR;
+                a->wheel_scrolling = true;
                 move_vertical(a, delta);
                 sync_outline_to_cursor(a);
                 app_update_info(a);
@@ -7985,6 +7988,9 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
 
 static void app_handle_key(App *a, KeyEvent *ev)
 {
+    if (ev->code != KEY_MOUSE ||
+        (ev->mouse_button != 64 && ev->mouse_button != 65))
+        a->wheel_scrolling = false;
     if (a->minimized) {
         if (ev->code != KEY_MOUSE ||
             (ev->mouse_button == 0 && !ev->mouse_release)) {
