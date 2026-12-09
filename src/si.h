@@ -30,6 +30,7 @@
 #define SI_RELATION_AUTO_MAX_FILES 2000
 #define SI_RELATION_AUTO_MAX_DEPTH 12
 #define SI_MAX_UNDO_RECORDS 20000
+#define SI_MAX_STATE_POSITIONS 64
 
 #define SI_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -108,9 +109,30 @@ bool path_stat_info(const char *path, long long *size, long long *mtime);
 
 /* Last project/editor position and recent project history. */
 char *state_path(void);
-bool state_load(char **root, char **file, int *cursor, StrList *recent);
+
+typedef struct {
+    char *root;
+    char *file;
+    int cursor;
+} StatePos;
+
+typedef struct {
+    StatePos *items;
+    size_t count;
+    size_t cap;
+} StatePosList;
+
+void state_positions_init(StatePosList *l);
+void state_positions_free(StatePosList *l);
+const StatePos *state_position_find(const StatePosList *l, const char *root);
+void state_position_set(StatePosList *l, const char *root, const char *file,
+                        int cursor);
+
+bool state_load(char **root, char **file, int *cursor, StrList *recent,
+                StatePosList *positions);
 bool state_save(const char *root, const char *file, int cursor,
-                int scroll_line, int scroll_col, const StrList *recent);
+                int scroll_line, int scroll_col, const StrList *recent,
+                const StatePosList *positions);
 
 /* ------------------------------------------------------------------ */
 /* Directory iteration                                                 */

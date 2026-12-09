@@ -25,20 +25,21 @@
 - Makefile 的 `%.o: %.c` 不跟踪头文件依赖：改过 `.h` 后执行 `make clean && make -j`，否则可能链接旧对象。
 - 新增 `.c` 时必须同时加入 Makefile 的 `SRC`，以及测试所需的 `CORE` / `UI_CORE`，否则主程序或测试会漏符号。
 - 编译选项是 `-std=c11 -Wall -Wextra -Wpedantic`；当前 GCC 下已有少量 `-Wformat-truncation` 警告（`util.c` / `render.c` / `app.c`），目标是不要新增警告。
-- Linux 当前实测：test_core 364、test_keys 32、ui_smoke 408。`test_keys` 的 macOS Option 用例在 `#if defined(__APPLE__)` 内，数量会与本机不同。`ui_smoke` 会真实调用 C 编译器：一次编译 `tests/fixtures/demo`（该 fixture 故意混用 C/C++ 语法，预期失败），一次在临时目录编译最小程序（预期成功），并清理 `build/`。
+- Linux 当前实测：test_core 388、test_keys 32、ui_smoke 477。`test_keys` 的 macOS Option 用例在 `#if defined(__APPLE__)` 内，数量会与本机不同。`ui_smoke` 会真实调用 C 编译器：一次编译 `tests/fixtures/demo`（该 fixture 故意混用 C/C++ 语法，预期失败），一次在临时目录编译最小程序（预期成功），并清理 `build/`。
 
 ## 运行时主流程
 
 1. `src/main.c:main()` 解析参数；无路径且交互模式时不解析项目，交给 `ui_run()` 显示最近项目列表；显式路径才解析为项目根；批量模式无路径仍使用 `.`。
-2. `ui_run()`（`src/app.c`）：`term_init()` → `state_load()` 读取 `recent=` 历史 → 有显式根目录才 `project_load_cached()` 并打开初始文件；否则空工作区 + `app_project_picker_open()`。
+2. `ui_run()`（`src/app.c`）：`term_init()` → `state_load()` 读取 `recent=` 历史和 `pos=` 位置 → 有显式根目录才 `project_load_cached()` 并打开初始文件（显式文件优先；显式文件与记忆文件一致时恢复光标，不同文件从第 1 行打开；无显式文件时按 `pos=` 恢复上次文件与光标；再否则 `main.c` / 第一个文件）；否则空工作区 + `app_project_picker_open()`。
 3. 主循环：`app_layout()` → 选择项修正 → 编辑器焦点时 `app_sync_callflow()` → `app_render()`（含补全浮层/编译窗口）→ `relations_pending` 时构建并保存关系表 → `term_read_key()` → `app_handle_key()`；编辑器按键后再刷新 outline/info/callflow。编辑字符/退格/删除后由 `app_completion_update()` 重新收集候选。
 4. `Ctrl+F5`/Compile 菜单调用 `app_compile_begin()`：它会阻塞主循环，内部启动子进程、每 30ms 轮询输出并重绘，Esc/Ctrl+C 取消；结束后编译窗口保持打开，等待 Enter/Esc 关闭。
-5. 退出时保存 `.si-index`（关系表就绪时）和 `~/.si-c-state`（含 `recent=` 历史），再 `term_shutdown()`，最后释放补全/编译运行时数据（含 `compile_log`）。
+5. 退出时保存 `.si-index`（关系表就绪时）和 `~/.si-c-state`（含 `recent=` 历史和 `pos=` 位置），再 `term_shutdown()`，最后释放补全/编译运行时数据（含 `compile_log`）。
 
 - 渲染是整帧重绘：`app_render()` 把内容写入 `Str`，最后一次性 `term_write()`，并用 `ESC[?2026h/l` 同步输出；不要在 `render.c` 里直接写 stdout。
 - 输入：`term.c` 把字节流解码成 `KeyEvent`；`term_decode_sequence()` 是给测试用的纯解码入口。全局快捷键在 `app_handle_key()`，各面板按键在 `app_handle_editor_key()` / `app_handle_outline_key()` / `app_handle_file_key()` / `app_handle_symbol_key()`。
 - 模态优先级：`app_handle_key()` 最先处理编译窗口，然后处理关系表提示、右键菜单、帮助、目录选择器、主菜单、符号选择器、输入提示、最近项目列表，再处理全局快捷键，最后按焦点分发；新增全局键要放在焦点 switch 之前。
-- Ctrl+字母没有统一枚举；现有代码直接用 ASCII 控制码（如 `1`=Ctrl+A、`3`=Ctrl+C、`17`=Ctrl+Q、`19`=Ctrl+S）；新增按键请沿用同一模式。`Ctrl+A` 在编辑器全选当前文件，并把整个编辑区绘制为选中背景；保存全部只保留在 Project 菜单；`Ctrl+C`/`Ctrl+V` 使用内部剪贴板并发送 OSC52。`F3`/`F4` 是当前文件查找下一个/上一个（复用 `last_find`），`Ctrl+F3`/`Ctrl+F4` 才是聚焦 CALL FLOW/编辑器。
+- Ctrl+字母没有统一枚举；现有代码直接用 ASCII 控制码（如 `1`=Ctrl+A、`3`=Ctrl+C、`17`=Ctrl+Q、`19`=Ctrl+S）；新增按键请沿用同一模式。`F3`/`F4` 是当前文件查找下一个/上一个（复用 `last_find`），`Ctrl+F3`/`Ctrl+F4` 才是聚焦 CALL FLOW/编辑器。
+- `Ctrl+A` 是编辑器全选（整块编辑器面板用选中色高亮），Save All 只保留在 Project 菜单；全选后 `Ctrl+C` 复制全文，`Ctrl+V` 会替换当前选区。
 
 ## 数据模型与索引逻辑
 
@@ -49,7 +50,7 @@
 - 关系表是独立阶段：`project_load()` 只建符号；`project_build_relations()` 才建调用边和全局变量使用表。调用边有两类：函数体里的直接调用 `name(`，以及函数名作为值出现（函数指针、`signal(SIGINT, handler)`、`std::thread` 参数等）；后者标记为 `is_reference`，CALL FLOW 中显示为 `[ref]`。同名方法解析优先匹配调用点的 `Class::`/`ns::Class::` 限定，其次匹配调用者所在类，最后退回同文件/首个定义；CALL FLOW 方框用 `symbol_short_name()` 保留限定名。不跟踪先存入变量/结构体再注册的间接关系。CALL FLOW 在未构建时显示 `RELATION INDEX NOT BUILT`，按 `Alt/Option+R` 或在大项目提示中确认后才构建；写 UI 测试时要显式调用它。
 - `project_find_refs()` / `project_search_text()` 从磁盘重新读文件，不包含未保存的缓冲区；`--refs` / `--search` 同理。
 - 缓存 `.si-index` 位于项目根目录，magic 为 `SICACH2`、版本为 `5`。改动 `Project`/`ProjectFile`/`Symbol`/`CallEdge`/`VarUse` 的持久化字段或顺序时，必须提升 `SI_CACHE_VERSION`（必要时改 magic），否则旧缓存会被错误解读。缓存只校验文件大小 + mtime，不做增量扫描；新增或删除文件需按 F5 重建。
-- `~/.si-c-state` 除 `root=`/`file=`/`cursor=` 外还保存 `recent=` 项目历史（最近在前、绝对路径、读取时去重）。空工作区退出也必须写入历史，不能因 `root` 为空跳过；旧版只有 `root=` 时会在读取阶段迁移为第一条 recent。
+- `~/.si-c-state` 除 `root=`/`file=`/`cursor=` 外还保存 `recent=` 项目历史（最近在前、绝对路径、读取时去重）和每个项目一条 Tab 分隔的 `pos=<root>\t<file>\t<cursor>`（最多 `SI_MAX_STATE_POSITIONS` 条，最近使用在前；路径里的 `%`、Tab、CR、LF 做百分号转义）。空工作区退出也必须写入历史和已记忆位置，不能因 `root` 为空跳过；旧版只有 `root=` 时会在读取阶段迁移为第一条 recent，并用 `file=`/`cursor=` 合成一条位置记录。
 - `ui_run()` 里 `a.project = project` 是所有权转移；局部 `project` 不再单独释放，最后由 `project_free(&a.project)` 清理。
 - 编译计划（`compile.c`）：项目根有 `Makefile` / `makefile` / `GNUmakefile` 时执行 `make -C <root>`；否则按扩展名探测 `cc`/`gcc`/`clang` 与 `c++`/`g++`/`clang++`，每个源文件 `-c` 到 `build/obj/<rel>.o`，再用 C/C++ 驱动链接成 `build/<项目名>`（目录由 `compile_plan_prepare()` 创建）。混合项目用各自的编译器编译、用 C++ 驱动链接。`compile_process_start()` 用 fork/pipe/setpgid，输出经 `compile_sanitize_append()` 去掉 ANSI/CR 并展开 Tab；取消时向进程组发 SIGTERM，再升级到 SIGKILL。Windows 后端只返回“不支持编译”错误。
 - 编译窗口状态放在 `App`：`compile_active/running/ok/cancelled`、`compile_log`、`compile_scroll`、`compile_popup_*`；绘制在 `render.c:draw_compile()`，按键在 `app.c:app_compile_handle_key()`，编译前会 `save_all()`，Save 失败则不启动。

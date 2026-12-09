@@ -86,6 +86,16 @@ static void sgr_find_highlight_fg(Str *s)
         sgr_fg(s, 0);
 }
 
+static int find_highlight_bg_color(void)
+{
+    return g_colors >= 256 ? 226 : 11;
+}
+
+static int find_highlight_fg_color(void)
+{
+    return g_colors >= 256 ? 16 : 0;
+}
+
 static void sgr_bold(Str *s)
 {
     str_puts(s, "\x1b[1m");
@@ -647,35 +657,198 @@ static void draw_outline_row(App *a, Str *out, int row)
     sgr_reset(out);
 }
 
-static void draw_file_row(App *a, Str *out, int row)
+static unsigned char lower_ascii_byte(unsigned char c)
 {
-    const Theme *t = &a->theme;
-    int idx = a->file_scroll + row;
-    bool selected = a->focus == FOCUS_PROJECT && idx == a->file_sel;
-    bool info_selected = a->info_valid && a->info_def_file == idx;
-    int active_fi = app_active_file_index(a);
-    int bg = selected ? t->accent_bg : (idx == active_fi ? t->panel_alt : t->panel);
-    int fg = selected ? t->selection_fg : (idx == active_fi ? t->fg : t->dim);
-    char path[1024];
-    char shortpath[1024];
-    char label[1200];
-    Buffer *b;
+    if (c >= 'A' && c <= 'Z')
+        return (unsigned char)(c - 'A' + 'a');
+    return c;
+}
 
-    if (info_selected) {
-        sgr_find_highlight_bg(out);
-        sgr_find_highlight_fg(out);
-    } else {
+static int file_match_marks(const char *text, const char *filter, int *marks,
+                            int max_marks)
+{
+    int n = 0;
+    int ti = 0;
+    const char *f;
+
+    for (f = filter; *f; f++) {
+        unsigned char fc = lower_ascii_byte((unsigned char)*f);
+        bool found = false;
+
+        while (text[ti]) {
+            if (lower_ascii_byte((unsigned char)text[ti]) == fc) {
+                found = true;
+                break;
+            }
+            ti++;
+        }
+        if (!found)
+            return 0;
+        if (n < max_marks)
+            marks[n++] = ti;
+        ti++;
+    }
+    return n;
+}
+
+static int draw_file_text(Str *out, const char *s, size_t len, int maxw,
+                          bool pad, int base_off, const char *filter,
+                          int bg, int fg)
+{
+    int marks[128];
+    int nmarks = 0;
+    int w = 0;
+    size_t i = 0;
+    bool hl = false;
+
+    if (maxw <= 0)
+        return 0;
+    if (base_off >= 0 && (size_t)base_off < len && filter[0])
+        nmarks = file_match_marks(s + base_off, filter, marks, 128);
+    sgr_bg(out, bg);
+    sgr_fg(out, fg);
+    while (i < len && w < maxw) {
+        uint32_t cp;
+        int n = utf8_decode(s + i, len - i, &cp);
+        bool want = false;
+        int cw;
+
+        if (n <= 0) {
+            char q = '?';
+
+            str_append(out, &q, 1);
+            w++;
+            i++;
+            continue;
+        }
+        if (cp == '\t') {
+            int emit = SI_TAB_WIDTH - (w % SI_TAB_WIDTH);
+
+            if (w + emit > maxw)
+                emit = maxw - w;
+            draw_spaces(out, emit);
+            w += emit;
+            i += (size_t)n;
+            continue;
+        }
+        if (cp < 32 || (cp >= 0x7F && cp < 0xA0)) {
+            if (w + 1 > maxw)
+                break;
+            str_putc(out, '?');
+            w++;
+            i += (size_t)n;
+            continue;
+        }
+        cw = utf8_cp_width(cp);
+        if (cw == 0) {
+            str_append(out, s + i, (size_t)n);
+            i += (size_t)n;
+            continue;
+        }
+        if (w + cw > maxw)
+            break;
+        if (base_off >= 0 && (int)i >= base_off) {
+            int k;
+            int off = (int)i - base_off;
+
+            for (k = 0; k < nmarks; k++) {
+                if (marks[k] == off) {
+                    want = true;
+                    break;
+                }
+            }
+        }
+        if (want != hl) {
+            if (want) {
+                sgr_find_highlight_bg(out);
+                sgr_find_highlight_fg(out);
+            } else {
+                sgr_bg(out, bg);
+                sgr_fg(out, fg);
+            }
+            hl = want;
+        }
+        str_append(out, s + i, (size_t)n);
+        w += cw;
+        i += (size_t)n;
+    }
+    if (hl) {
         sgr_bg(out, bg);
         sgr_fg(out, fg);
     }
-    if ((size_t)idx >= a->project.file_count) {
-        if (info_selected) {
-            sgr_bg(out, t->panel);
+    if (pad)
+        draw_spaces(out, maxw - w);
+    return w;
+}
+
+static void draw_file_filter(App *a, Str *out)
+{
+    const Theme *t = &a->theme;
+    bool active = a->focus == FOCUS_PROJECT;
+    int width = a->rw;
+    int used;
+    int avail;
+
+    sgr_bg(out, active ? t->panel_alt : t->panel);
+    sgr_fg(out, active ? t->fg : t->dim);
+    if (active)
+        sgr_bold(out);
+    used = draw_text(out, " Filter: ", 9, width, false);
+    avail = width - used;
+    if (avail > 0) {
+        if (a->file_filter_len > 0) {
+            sgr_fg(out, t->fg);
+            used += draw_text(out, a->file_filter,
+                              (size_t)a->file_filter_len, avail, false);
+        } else {
             sgr_fg(out, t->dim);
+            used += draw_text(out, "type to filter", 14, avail, false);
         }
+    }
+    if (active && used < width) {
+        sgr_bg(out, t->accent_bg);
+        sgr_fg(out, t->selection_fg);
+        str_putc(out, ' ');
+        used++;
+    }
+    if (used < width) {
+        sgr_bg(out, active ? t->panel_alt : t->panel);
+        draw_spaces(out, width - used);
+    }
+    sgr_reset(out);
+}
+
+static void draw_file_row(App *a, Str *out, int row)
+{
+    const Theme *t = &a->theme;
+    int vr = a->file_scroll + row;
+    int idx;
+    bool selected;
+    bool info_selected;
+    int active_fi = app_active_file_index(a);
+    int bg;
+    int fg;
+    char path[1024];
+    char shortpath[1024];
+    char label[1200];
+    const char *base;
+    int base_off;
+    Buffer *b;
+
+    if ((size_t)vr >= a->file_view_count) {
+        sgr_bg(out, t->panel);
         draw_spaces(out, a->rw);
         sgr_reset(out);
         return;
+    }
+    idx = a->file_view[vr];
+    selected = a->focus == FOCUS_PROJECT && idx == a->file_sel;
+    info_selected = a->info_valid && a->info_def_file == idx;
+    bg = selected ? t->accent_bg : (idx == active_fi ? t->panel_alt : t->panel);
+    fg = selected ? t->selection_fg : (idx == active_fi ? t->fg : t->dim);
+    if (info_selected) {
+        bg = find_highlight_bg_color();
+        fg = find_highlight_fg_color();
     }
     b = NULL;
     {
@@ -689,9 +862,13 @@ static void draw_file_row(App *a, Str *out, int row)
     }
     snprintf(path, sizeof(path), "%s", a->project.files[idx].rel);
     path_shorten(path, a->rw - 3, shortpath, sizeof(shortpath));
+    base = strrchr(shortpath, '/');
+    base = base ? base + 1 : shortpath;
+    base_off = 2 + (int)(base - shortpath);
     snprintf(label, sizeof(label), "%c %s%s", idx == active_fi ? '>' : ' ',
              shortpath, b && buf_is_dirty(b) ? "*" : "");
-    draw_text(out, label, strlen(label), a->rw, true);
+    draw_file_text(out, label, strlen(label), a->rw, true, base_off,
+                   a->file_filter, bg, fg);
     sgr_reset(out);
 }
 
@@ -1294,6 +1471,10 @@ static void draw_header(App *a, Str *out)
             }
             snprintf(title, sizeof(title), " CALL FLOW (%lu) ",
                      (unsigned long)nodes);
+        } else if (a->file_filter_len > 0) {
+            snprintf(title, sizeof(title), " PROJECT FILES (%lu/%lu) ",
+                     (unsigned long)a->file_view_count,
+                     (unsigned long)a->project.file_count);
         } else {
             snprintf(title, sizeof(title), " PROJECT FILES (%lu) ",
                      (unsigned long)a->project.file_count);
@@ -1363,10 +1544,14 @@ static void draw_hint(App *a, Str *out)
         hint = " NO PROJECT  Ctrl+O open folder  Ctrl+N new project  F1 help ";
     else if (a->comp_active)
         hint = " COMPLETION  Up/Down select  PgUp/PgDn  Tab/Enter accept  Esc close ";
+    else if (a->defs_active && a->focus == FOCUS_INFO)
+        hint = " DEFINITIONS  Up/Down preview  Enter preview  Esc close ";
+    else if (a->defs_active && a->focus == FOCUS_EDITOR)
+        hint = " DEFINITIONS  Tab focuses list  Esc closes  F1 help ";
     else if (a->focus == FOCUS_OUTLINE)
         hint = " OUTLINE  Up/Down select  Enter jumps  Tab focus  Esc editor  F1 help ";
     else if (a->focus == FOCUS_PROJECT)
-        hint = " PROJECT  Up/Down select  Enter opens  Tab focus  Esc editor  F1 help ";
+        hint = " PROJECT  type to filter  Up/Down select  Enter opens  Esc clear/editor ";
     else if (a->focus == FOCUS_CONTEXT)
         hint = " CALL FLOW  Up/Down select  Enter jumps  Tab focus  Esc editor  F1 help ";
     else if (a->focus == FOCUS_INFO)
@@ -2101,66 +2286,6 @@ static void draw_menu(App *a, Str *out)
 }
 
 /* ------------------------------------------------------------------ */
-/* Definition chooser overlay                                          */
-/* ------------------------------------------------------------------ */
-
-static void draw_chooser(App *a, Str *out)
-{
-    int boxw = SI_MIN(100, a->cols - 2);
-    int boxh = SI_MIN(24, a->rows - 2);
-    int x = (a->cols - boxw) / 2;
-    int y = (a->rows - boxh) / 2;
-    int content = boxw - 4;
-    int visible = SI_MAX(1, (boxh - 4) / 2);
-    char title[256];
-    int i;
-
-    if (boxw < 40 || boxh < 8)
-        return;
-    if (a->chooser_sel < a->chooser_scroll)
-        a->chooser_scroll = a->chooser_sel;
-    if (a->chooser_sel >= a->chooser_scroll + visible)
-        a->chooser_scroll = a->chooser_sel - visible + 1;
-    snprintf(title, sizeof(title), "SELECT DEFINITION: %s",
-             a->chooser_word);
-    draw_window_frame(a, out, x, y, boxw, boxh, title, true);
-    for (i = 2; i < boxh - 2; i++) {
-        int slot = (i - 2) / 2;
-        int rowoff = (i - 2) % 2;
-        int idx = a->chooser_scroll + slot;
-        sgr_move(out, y + i, x + 2);
-        if (idx >= 0 && (size_t)idx < a->chooser_count) {
-            ChooserItem *ci = &a->chooser_items[idx];
-            Symbol *s = &a->project.syms[ci->sym_index];
-            bool selected = idx == a->chooser_sel;
-            sgr_bg(out, selected ? a->theme.accent_bg : a->theme.face);
-            sgr_fg(out, selected ? a->theme.selection_fg
-                                 : (rowoff == 0 ? a->theme.fg
-                                                : a->theme.dim));
-            if (selected)
-                sgr_bold(out);
-            if (rowoff == 0) {
-                char head[320];
-                snprintf(head, sizeof(head), "%c %s:%d  %s",
-                         selected ? '>' : ' ',
-                         a->project.files[s->file_index].rel,
-                         s->line, s->signature);
-                draw_text(out, head, strlen(head), content, true);
-            } else {
-                draw_text(out, ci->code, strlen(ci->code), content, true);
-            }
-        } else {
-            fill_cells(out, a->theme.face, content);
-        }
-        sgr_reset(out);
-    }
-    dialog_text_row(a, out, x + 2, y + boxh - 2, content,
-                    "Up/Down choose   Enter select   Esc cancel",
-                    a->theme.dim);
-    a->show_cursor = false;
-}
-
-/* ------------------------------------------------------------------ */
 /* Completion popup                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -2403,24 +2528,66 @@ static void draw_info_header(App *a, Str *out, const char *label,
     sgr_reset(out);
 }
 
+static void draw_def_row(App *a, Str *out, int row)
+{
+    const Theme *t = &a->theme;
+    int idx = a->defs_scroll + row;
+
+    if (idx < 0 || (size_t)idx >= a->defs_count) {
+        sgr_bg(out, t->panel);
+        draw_spaces(out, a->cw);
+        sgr_reset(out);
+        return;
+    }
+    {
+        Symbol *s = &a->project.syms[a->defs_items[idx]];
+        bool selected = idx == a->defs_sel;
+        char head[512];
+
+        snprintf(head, sizeof(head), "%c %s:%d  %s",
+                 selected ? '>' : ' ',
+                 a->project.files[s->file_index].rel, s->line,
+                 s->signature ? s->signature : s->name);
+        sgr_bg(out, selected ? t->accent_bg : t->panel);
+        sgr_fg(out, selected ? t->selection_fg : t->fg);
+        if (selected)
+            sgr_bold(out);
+        draw_text(out, head, strlen(head), a->cw, true);
+        sgr_reset(out);
+    }
+}
+
 static void draw_info(App *a, Str *out, int row)
 {
     const Theme *t = &a->theme;
     Buffer *ib = a->info_buffer ? a->info_buffer : app_buffer(a);
     int line_count = ib ? (int)buf_line_count(ib) : 0;
-    int code_row = row - 2;
-    int line = a->info_code_start + a->info_scroll + code_row;
+    int list_rows;
+    int preview_row;
+    int code_row;
+    int line;
     int digits = 1;
     int n = line_count;
     int gutter;
     int text_w;
 
-    if (a->info_valid && row == 0) {
+    /* app.c keeps defs_scroll/defs_sel in range on every key path; drawing
+     * only needs the shared row count so the preview starts at the same row. */
+    list_rows = app_defs_list_rows(a);
+    preview_row = row - list_rows;
+    code_row = preview_row - 2;
+    line = a->info_code_start + a->info_scroll + code_row;
+
+    if (a->defs_active && row < list_rows) {
+        draw_def_row(a, out, row);
+        return;
+    }
+    if (a->info_valid && preview_row == 0) {
         draw_info_header(a, out, a->info_kind[0] ? a->info_kind : "SYMBOL",
                          a->info_word);
         return;
     }
-    if (a->info_valid && row == 1) {
+    if (a->info_valid && preview_row == 1) {
         draw_info_header(a, out, "DEFINED", a->info_where);
         return;
     }
@@ -2434,7 +2601,7 @@ static void draw_info(App *a, Str *out, int row)
     text_w = a->cw - gutter - 3;
     if (!a->info_valid || !ib || a->info_code_start <= 0) {
         sgr_bg(out, t->panel);
-        if (row == 0) {
+        if (preview_row == 0) {
             sgr_fg(out, t->dim);
             draw_spaces(out, 1);
             draw_text(out, "CLICK A FUNCTION OR VARIABLE TO SEE ITS CODE",
@@ -2504,7 +2671,11 @@ static void draw_content(App *a, Str *out)
                 draw_editor_row(a, out, row, line);
             }
         } else if (row == a->top_h) {
-            if (a->info_valid && a->info_word[0])
+            if (a->defs_active)
+                snprintf(dlabel, sizeof(dlabel),
+                         " \xe2\x86\x95 DEFINITIONS  %s (%lu) ",
+                         a->defs_word, (unsigned long)a->defs_count);
+            else if (a->info_valid && a->info_word[0])
                 snprintf(dlabel, sizeof(dlabel), " \xe2\x86\x95 CODE  %s  %s ",
                          a->info_word, a->info_where);
             else
@@ -2525,7 +2696,10 @@ static void draw_content(App *a, Str *out)
                 draw_spaces(out, a->rw);
                 sgr_reset(out);
             } else if (row < a->right_top_h) {
-                draw_file_row(a, out, row);
+                if (row == 0)
+                    draw_file_filter(a, out);
+                else
+                    draw_file_row(a, out, row - 1);
             } else if (row == a->right_top_h) {
                 if (a->view.title[0])
                     snprintf(dlabel, sizeof(dlabel), " \xe2\x86\x95 %s ",
@@ -2900,7 +3074,7 @@ void app_render(App *a)
         if (a->comp_active)
             draw_completion(a, &out);
         if (a->project_picker_active && !a->dir_active &&
-            !a->menu_active && !a->chooser_active &&
+            !a->menu_active &&
             a->prompt == PROMPT_NONE && !a->help &&
             !a->relation_building && !a->relation_ready_prompt &&
             !a->relations_large_prompt && !a->context_menu_active) {
@@ -2918,8 +3092,6 @@ void app_render(App *a)
             draw_project_name_prompt(a, &out);
         if (a->menu_active)
             draw_menu(a, &out);
-        if (a->chooser_active)
-            draw_chooser(a, &out);
         if (a->dir_active)
             draw_dir_picker(a, &out);
         if (a->context_menu_active)
@@ -2937,7 +3109,7 @@ void app_render(App *a)
     {
         bool cursor_visible = a->show_cursor && !a->help &&
                               !a->minimized &&
-                              !a->chooser_active && !a->menu_active &&
+                              !a->menu_active &&
                               !a->dir_active && !a->relation_building &&
                               !a->relation_ready_prompt &&
                               !a->relations_large_prompt &&

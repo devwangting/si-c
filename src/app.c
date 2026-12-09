@@ -21,7 +21,9 @@ static void file_selection_fix(App *a);
 static void app_menu_open_group(App *a, int group);
 static void app_clear_highlight(App *a);
 static void app_toggle_highlight(App *a);
-static void app_chooser_open(App *a, const IntList *defs, const char *word);
+static void app_defs_open(App *a, const IntList *defs, const char *word);
+static void app_defs_close(App *a);
+static void app_defs_fix(App *a);
 static void app_menu_open(App *a);
 static void app_prompt_begin(App *a, PromptKind kind, const char *initial);
 static void app_project_picker_close(App *a);
@@ -229,6 +231,7 @@ void app_layout(App *a)
         a->ed_h = a->content_height;
         a->ed_w = SI_MAX(1, a->cw - 6);
         a->gutter_w = 3;
+        app_defs_fix(a);
         return;
     }
 
@@ -251,6 +254,7 @@ void app_layout(App *a)
         a->right_split_row = a->split_row;
         a->ed_h = a->top_h;
         a->ed_w = SI_MAX(1, a->cw - a->gutter_w - 3);
+        app_defs_fix(a);
         return;
     }
 
@@ -326,6 +330,7 @@ void app_layout(App *a)
     a->right_split_row = a->content_top + a->right_top_h;
     a->ed_h = a->top_h;
     a->ed_w = SI_MAX(1, a->cw - a->gutter_w - 3);
+    app_defs_fix(a);
 }
 
 void app_set_status(App *a, const char *fmt, ...)
@@ -639,6 +644,7 @@ static void set_cursor_line_col(App *a, Buffer *b, int line, int col)
 void app_open_file_index(App *a, int fi, int line, int col, bool record)
 {
     app_completion_close(a);
+    app_defs_close(a);
     Buffer *b;
     int idx;
     const char *path;
@@ -690,6 +696,7 @@ void app_open_file_index(App *a, int fi, int line, int col, bool record)
 int app_open_path(App *a, const char *path, int line, bool record)
 {
     app_completion_close(a);
+    app_defs_close(a);
     char *abs;
     int fi;
     int idx;
@@ -795,6 +802,7 @@ void app_push_location(App *a)
 
 static void goto_nav(App *a, NavLoc *loc)
 {
+    app_defs_close(a);
     int idx = open_buffer_path(a, loc->path);
     Buffer *b;
     if (idx < 0)
@@ -2866,7 +2874,7 @@ static bool completion_context(App *a, CompletionContext *ctx)
     int p;
 
     if (a->focus != FOCUS_EDITOR || a->prompt != PROMPT_NONE ||
-        a->help || a->menu_active || a->chooser_active || a->dir_active ||
+        a->help || a->menu_active || a->dir_active ||
         a->project_picker_active || a->context_menu_active ||
         a->relation_building || a->relation_ready_prompt ||
         a->relations_large_prompt || a->has_selection)
@@ -3836,7 +3844,7 @@ static bool symbol_is_definition(const Symbol *s)
  * Resolve a name in strict priority order:
  *   current file definitions -> other-file definitions -> declarations.
  * If the chosen priority level has multiple candidates, return -1 and
- * fill `choice`; the caller opens the definition chooser.
+ * fill `choice`; the caller opens the definition candidate list.
  */
 static int app_pick_symbol(App *a, const char *word, bool member_access,
                            IntList *choice)
@@ -3956,6 +3964,57 @@ static int member_parent_symbol(Project *p, const Symbol *member)
     return best;
 }
 
+static bool symbol_is_user_type(SymbolKind kind)
+{
+    return kind == SYM_STRUCT || kind == SYM_UNION || kind == SYM_ENUM ||
+           kind == SYM_CLASS || kind == SYM_TYPEDEF;
+}
+
+static bool line_starts_with_word(Buffer *b, int line0, const char *word)
+{
+    size_t start;
+    size_t end;
+    size_t n;
+    size_t wlen = strlen(word);
+
+    if (!b || line0 < 0 || (size_t)line0 >= buf_line_count(b))
+        return false;
+    start = buf_line_start(b, line0);
+    end = buf_line_content_end(b, line0);
+    while (start < end && (b->data[start] == ' ' || b->data[start] == '\t'))
+        start++;
+    n = end - start;
+    if (n < wlen || memcmp(b->data + start, word, wlen) != 0)
+        return false;
+    return n == wlen || b->data[start + wlen] == ' ' ||
+           b->data[start + wlen] == '\t';
+}
+
+static int type_preview_start(Buffer *ib, const Symbol *s)
+{
+    const char *word = NULL;
+    int line;
+
+    if (!s)
+        return 1;
+    if (s->kind == SYM_STRUCT || s->kind == SYM_UNION ||
+        s->kind == SYM_ENUM || s->kind == SYM_CLASS)
+        return s->line;
+    if (!ib || s->kind != SYM_TYPEDEF)
+        return s->line;
+    if (s->signature && strncmp(s->signature, "typedef", 7) == 0)
+        word = "typedef";
+    else if (s->signature && strncmp(s->signature, "using", 5) == 0)
+        word = "using";
+    if (!word)
+        return s->line;
+    for (line = s->line; line >= 1; line--) {
+        if (line_starts_with_word(ib, line - 1, word))
+            return line;
+    }
+    return s->line;
+}
+
 void app_update_info(App *a)
 {
     Buffer *b = app_buffer(a);
@@ -3966,9 +4025,12 @@ void app_update_info(App *a)
     int fi;
     bool member_access = false;
 
+    if (a->suppress_live_info)
+        return;
     if (b && (a->locals_buf != a->active || a->locals_rev != b->rev))
         app_rebuild_locals(a);
     if (!b) {
+        app_defs_close(a);
         a->info_valid = false;
         a->info_word[0] = '\0';
         buf_free(a->info_buffer);
@@ -3978,6 +4040,7 @@ void app_update_info(App *a)
     word = word_at_cursor(a);
     line = buf_line_of_offset(b, (size_t)b->cursor) + 1;
     if (!word) {
+        app_defs_close(a);
         a->info_valid = false;
         a->info_word[0] = '\0';
         a->info_line = line;
@@ -3985,6 +4048,8 @@ void app_update_info(App *a)
         a->info_buffer = NULL;
         return;
     }
+    if (a->defs_active && strcmp(a->defs_word, word) != 0)
+        app_defs_close(a);
     if (a->pending_info_sym >= 0 &&
         strcmp(a->pending_info_word, word) != 0) {
         a->pending_info_sym = -1;
@@ -4016,6 +4081,7 @@ void app_update_info(App *a)
     if (!member_access) {
         LocalVar *lv = find_local_var(a, line, word, strlen(word));
         if (lv) {
+            app_defs_close(a);
             a->info_def_file = fi;
             a->info_def_line = lv->line;
             a->info_def_end = lv->line + 2;
@@ -4045,6 +4111,7 @@ void app_update_info(App *a)
         char decl_type[256];
         if (find_local_decl(a, b, word, line, decl_type,
                             sizeof(decl_type), &decl_line, &decl_col)) {
+            app_defs_close(a);
             a->info_def_file = fi;
             a->info_def_line = decl_line;
             a->info_def_end = decl_line + 2;
@@ -4077,15 +4144,15 @@ void app_update_info(App *a)
         intlist_init(&choice);
         best = app_pick_symbol(a, word, member_access, &choice);
         if (choice.count > 1) {
-            if (a->wheel_scrolling ||
-                app_completion_suppresses_word(a, word)) {
+            if (app_completion_suppresses_word(a, word)) {
+                app_defs_close(a);
                 best = choice.items[0];
             } else {
-                app_chooser_open(a, &choice, word);
-                intlist_free(&choice);
-                free(word);
-                return;
+                app_defs_open(a, &choice, word);
+                best = a->defs_items[a->defs_sel];
             }
+        } else {
+            app_defs_close(a);
         }
         intlist_free(&choice);
     }
@@ -4104,6 +4171,15 @@ void app_update_info(App *a)
             a->info_buffer = buf_open(a->project.files[s->file_index].path,
                                       &err);
             free(err);
+        }
+        if (symbol_is_user_type(s->kind)) {
+            Buffer *ib = a->info_buffer;
+            int start;
+            if (!ib && s->file_index == fi)
+                ib = b;
+            start = type_preview_start(ib, s);
+            a->info_code_start = start;
+            a->info_def_end = s->end_line > start ? s->end_line : start;
         }
         snprintf(a->info_type, sizeof(a->info_type), "%s", s->signature);
         snprintf(a->info_signature, sizeof(a->info_signature), "%s",
@@ -4144,6 +4220,7 @@ void app_update_info(App *a)
                  "Shift+F12 shows references");
         a->info_valid = true;
     } else {
+        app_defs_close(a);
         int decl_line = 0;
         int decl_col = 0;
         char type[256];
@@ -4336,195 +4413,155 @@ static void action_symbol_search(App *a, const char *query)
     intlist_free(&ids);
 }
 
-static char *symbol_code_snippet(Project *p, Symbol *s)
-{
-    char *src = NULL;
-    size_t len = 0;
-    char *err = NULL;
-    char *out = NULL;
-    size_t p0;
-    size_t p1;
-    int target = s->line;
-    if (s->file_index < 0 || (size_t)s->file_index >= p->file_count)
-        return xstrdup(s->signature);
-    if (!file_read_all(p->files[s->file_index].path, SI_MAX_FILE_SIZE, &src,
-                       &len, &err)) {
-        free(err);
-        return xstrdup(s->signature);
-    }
-    if (s->kind == SYM_FUNCTION && s->end_line > s->line)
-        target = s->line + 1;
-    for (;;) {
-        p0 = 0;
-        {
-            int line = 1;
-            while (p0 < len && line < target) {
-                if (src[p0] == '\n')
-                    line++;
-                p0++;
-            }
-        }
-        p1 = p0;
-        while (p1 < len && src[p1] != '\n')
-            p1++;
-        while (p0 < p1 && (src[p0] == ' ' || src[p0] == '\t'))
-            p0++;
-        while (p1 > p0 && (src[p1 - 1] == ' ' || src[p1 - 1] == '\t' ||
-                           src[p1 - 1] == '\r'))
-            p1--;
-        if (target < s->end_line && p1 == p0) {
-            target++;
-            continue;
-        }
-        if (target < s->end_line && p1 == p0 + 1 && src[p0] == '{' &&
-            s->kind == SYM_FUNCTION) {
-            target++;
-            continue;
-        }
-        break;
-    }
-    if (p1 - p0 > 240)
-        p1 = p0 + 240;
-    out = xstrndup(src + p0, p1 - p0);
-    free(src);
-    return out;
-}
-
-static void app_chooser_close(App *a)
-{
-    size_t i;
-    for (i = 0; i < a->chooser_count; i++)
-        free(a->chooser_items[i].code);
-    free(a->chooser_items);
-    a->chooser_items = NULL;
-    a->chooser_count = 0;
-    a->chooser_active = false;
-    a->chooser_sel = 0;
-    a->chooser_scroll = 0;
-}
-
-static int chooser_visible(App *a)
-{
-    int rows = (a->rows - 8) / 2;
-    return rows > 0 ? rows : 1;
-}
-
-static void app_chooser_fix(App *a)
-{
-    int visible = chooser_visible(a);
-    if (a->chooser_sel < 0)
-        a->chooser_sel = 0;
-    if ((size_t)a->chooser_sel >= a->chooser_count)
-        a->chooser_sel = a->chooser_count ? (int)a->chooser_count - 1 : 0;
-    if (a->chooser_sel < a->chooser_scroll)
-        a->chooser_scroll = a->chooser_sel;
-    if (a->chooser_sel >= a->chooser_scroll + visible)
-        a->chooser_scroll = a->chooser_sel - visible + 1;
-    if (a->chooser_scroll < 0)
-        a->chooser_scroll = 0;
-}
-
-static void app_chooser_open(App *a, const IntList *defs, const char *word)
-{
-    size_t i;
-    app_completion_close(a);
-    app_chooser_close(a);
-    a->chooser_items = xcalloc(defs->count, sizeof(*a->chooser_items));
-    a->chooser_count = defs->count;
-    for (i = 0; i < defs->count; i++) {
-        Symbol *s = &a->project.syms[defs->items[i]];
-        a->chooser_items[i].sym_index = defs->items[i];
-        a->chooser_items[i].code = symbol_code_snippet(&a->project, s);
-    }
-    snprintf(a->chooser_word, sizeof(a->chooser_word), "%s", word);
-    a->chooser_active = true;
-    a->chooser_sel = 0;
-    a->chooser_scroll = 0;
-    app_set_status(a, "Choose a definition of '%s' (%lu candidates)", word,
-                   (unsigned long)defs->count);
-}
-
 static void app_show_context_for(App *a, int best, const char *word);
 
-static void app_chooser_select(App *a)
+static bool app_defs_same(const App *a, const IntList *defs,
+                          const char *word)
 {
-    int best;
-    char word[128];
-    if (!a->chooser_active || a->chooser_count == 0)
+    size_t i;
+    if (!a->defs_active || strcmp(a->defs_word, word) != 0 ||
+        a->defs_count != defs->count)
+        return false;
+    for (i = 0; i < defs->count; i++) {
+        if (a->defs_items[i] != defs->items[i])
+            return false;
+    }
+    return true;
+}
+
+static void app_defs_close(App *a)
+{
+    free(a->defs_items);
+    a->defs_items = NULL;
+    a->defs_count = 0;
+    a->defs_active = false;
+    a->defs_word[0] = '\0';
+    a->defs_sel = 0;
+    a->defs_scroll = 0;
+    a->pending_info_sym = -1;
+    a->pending_info_word[0] = '\0';
+}
+
+int app_defs_list_rows(App *a)
+{
+    int rows;
+    if (!a->defs_active || a->defs_count == 0 || a->bottom_h <= 0)
+        return 0;
+    rows = a->bottom_h / 2;
+    if (rows < 1)
+        rows = 1;
+    if ((size_t)rows > a->defs_count)
+        rows = (int)a->defs_count;
+    return rows;
+}
+
+static void app_defs_fix(App *a)
+{
+    int rows = app_defs_list_rows(a);
+    if (!a->defs_active || a->defs_count == 0) {
+        a->defs_sel = 0;
+        a->defs_scroll = 0;
         return;
-    best = a->chooser_items[a->chooser_sel].sym_index;
-    snprintf(word, sizeof(word), "%s", a->chooser_word);
-    app_chooser_close(a);
+    }
+    /* Selection must stay valid even while the list is hidden, otherwise
+     * Up/Down followed by app_defs_select() would index out of bounds. */
+    if (a->defs_sel < 0)
+        a->defs_sel = 0;
+    if ((size_t)a->defs_sel >= a->defs_count)
+        a->defs_sel = (int)a->defs_count - 1;
+    /* The list is hidden (maximized/small terminal); keep its scroll
+     * position so restoring the layout does not make it jump. */
+    if (a->bottom_h <= 0)
+        return;
+    if (rows < 1)
+        rows = 1;
+    if (a->defs_sel < a->defs_scroll)
+        a->defs_scroll = a->defs_sel;
+    if (a->defs_sel >= a->defs_scroll + rows)
+        a->defs_scroll = a->defs_sel - rows + 1;
+    if (a->defs_scroll < 0)
+        a->defs_scroll = 0;
+    if (a->defs_scroll > (int)a->defs_count - rows)
+        a->defs_scroll = (int)a->defs_count - rows;
+    if (a->defs_scroll < 0)
+        a->defs_scroll = 0;
+}
+
+static void app_defs_open(App *a, const IntList *defs, const char *word)
+{
+    size_t i;
+    if (app_defs_same(a, defs, word)) {
+        app_defs_fix(a);
+        return;
+    }
+    app_defs_close(a);
+    a->defs_items = xcalloc(defs->count, sizeof(*a->defs_items));
+    for (i = 0; i < defs->count; i++)
+        a->defs_items[i] = defs->items[i];
+    a->defs_count = defs->count;
+    snprintf(a->defs_word, sizeof(a->defs_word), "%s", word);
+    a->defs_active = true;
+    a->defs_sel = 0;
+    a->defs_scroll = 0;
+    app_set_status(a, "%lu definitions of '%s' - Tab to inspect, Esc closes",
+                   (unsigned long)defs->count, word);
+}
+
+static bool app_defs_matches_cursor(App *a)
+{
+    char *word;
+    bool same;
+    if (!a->defs_active)
+        return false;
+    word = word_at_cursor(a);
+    if (!word)
+        return false;
+    same = strcmp(a->defs_word, word) == 0;
+    free(word);
+    return same;
+}
+
+static void app_defs_preview_for(App *a, int best, const char *word)
+{
+    Symbol *s;
+    if (best < 0 || (size_t)best >= a->project.sym_count)
+        return;
+    s = &a->project.syms[best];
+    if (a->info_valid && a->info_def_file == s->file_index &&
+        a->info_def_line == s->line &&
+        strcmp(a->info_word, word) == 0)
+        return;
     a->pending_info_sym = best;
     snprintf(a->pending_info_word, sizeof(a->pending_info_word), "%s", word);
     a->info_line = -1;
     a->info_word[0] = '\0';
     app_update_info(a);
-    app_show_context_for(a, best, word);
-    a->context_sym = best;
-    a->focus = FOCUS_CONTEXT;
-    symbol_selection_fix(a);
-    app_set_status(a, "Pinned definition to %s:%d",
-                   a->project.files[a->project.syms[best].file_index].path,
-                   a->project.syms[best].line);
 }
 
-static void app_chooser_handle(App *a, KeyEvent *ev)
+static void app_defs_select(App *a)
 {
-    int visible = chooser_visible(a);
-    if (ev->code == KEY_MOUSE) {
-        int boxw = SI_MIN(100, a->cols - 2);
-        int boxh = SI_MIN(24, a->rows - 2);
-        int x = (a->cols - boxw) / 2;
-        int y = (a->rows - boxh) / 2;
-        int mx = ev->mouse_x;
-        int my = ev->mouse_y;
-        if (ev->mouse_button == 64 || ev->mouse_button == 65) {
-            a->chooser_sel += ev->mouse_button == 64 ? -1 : 1;
-            app_chooser_fix(a);
-            return;
-        }
-        if (ev->mouse_release || ev->mouse_button != 0)
-            return;
-        if (mx <= x || mx >= x + boxw || my <= y || my >= y + boxh) {
-            app_chooser_close(a);
-            app_set_status(a, "Definition selection cancelled");
-            return;
-        }
-        if (my >= y + 2 && my < y + boxh - 2) {
-            int slot = (my - (y + 2)) / 2;
-            int idx = a->chooser_scroll + slot;
-            if (idx >= 0 && (size_t)idx < a->chooser_count) {
-                a->chooser_sel = idx;
-                app_chooser_select(a);
-            }
-        }
+    int best;
+    char word[128];
+    if (!a->defs_active || a->defs_count == 0)
+        return;
+    if (!app_defs_matches_cursor(a)) {
+        app_defs_close(a);
+        a->info_line = -1;
+        a->info_word[0] = '\0';
+        app_update_info(a);
+        app_show_context(a);
         return;
     }
-    if (ev->code == KEY_ESC) {
-        app_chooser_close(a);
-        app_set_status(a, "Definition selection cancelled");
-        return;
-    }
-    if (ev->code == KEY_UP) {
-        a->chooser_sel--;
-    } else if (ev->code == KEY_DOWN) {
-        a->chooser_sel++;
-    } else if (ev->code == KEY_PGUP) {
-        a->chooser_sel -= visible;
-    } else if (ev->code == KEY_PGDN) {
-        a->chooser_sel += visible;
-    } else if (ev->code == KEY_HOME) {
-        a->chooser_sel = 0;
-    } else if (ev->code == KEY_END) {
-        a->chooser_sel = (int)a->chooser_count - 1;
-    } else if (ev->code == KEY_ENTER || ev->code == KEY_TAB) {
-        app_chooser_select(a);
-        return;
-    } else {
-        return;
-    }
-    app_chooser_fix(a);
+    app_defs_fix(a);
+    best = a->defs_items[a->defs_sel];
+    snprintf(word, sizeof(word), "%s", a->defs_word);
+    app_defs_preview_for(a, best, word);
+    app_show_context_for(a, best, word);
+    a->context_sym = best;
+    app_set_status(a, "Previewing definition %d/%lu: %s:%d",
+                   a->defs_sel + 1, (unsigned long)a->defs_count,
+                   a->project.files[a->project.syms[best].file_index].path,
+                   a->project.syms[best].line);
 }
 
 static void app_show_context_for(App *a, int best, const char *word)
@@ -4659,14 +4696,21 @@ void app_show_context(App *a)
     bool member_access = false;
 
     if (a->rw == 0) {
+        /* The CODE pane can still be visible in a 60-71 column terminal,
+         * so keep definition candidates unless the pane is gone too. */
+        if (a->bottom_h <= 0)
+            app_defs_close(a);
         app_set_status(a, "Terminal too narrow for the context pane");
         return;
     }
     word = word_at_cursor(a);
     if (!word) {
+        app_defs_close(a);
         app_set_status(a, "No identifier under cursor");
         return;
     }
+    if (a->defs_active && strcmp(a->defs_word, word) != 0)
+        app_defs_close(a);
     a->live_context_file = app_active_file_index(a);
     {
         Buffer *b = app_buffer(a);
@@ -4688,6 +4732,7 @@ void app_show_context(App *a)
                                     &dl, &dc);
         }
         if (local) {
+            app_defs_close(a);
             app_show_local_context(a, word, ln);
             free(word);
             return;
@@ -4696,15 +4741,15 @@ void app_show_context(App *a)
     intlist_init(&choice);
     best = app_pick_symbol(a, word, member_access, &choice);
     if (choice.count > 1) {
-        if (a->wheel_scrolling ||
-            app_completion_suppresses_word(a, word)) {
+        if (app_completion_suppresses_word(a, word)) {
+            app_defs_close(a);
             best = choice.items[0];
         } else {
-            app_chooser_open(a, &choice, word);
-            intlist_free(&choice);
-            free(word);
-            return;
+            app_defs_open(a, &choice, word);
+            best = a->defs_items[a->defs_sel];
         }
+    } else {
+        app_defs_close(a);
     }
     intlist_free(&choice);
     if (best < 0) {
@@ -4719,6 +4764,7 @@ void app_show_context(App *a)
         free(word);
         return;
     }
+    app_defs_preview_for(a, best, word);
     app_show_context_for(a, best, word);
     free(word);
 }
@@ -4730,9 +4776,11 @@ void app_sync_callflow(App *a)
     int fi;
     int line;
 
+    if (a->suppress_live_info)
+        return;
     if (a->focus != FOCUS_EDITOR || a->prompt != PROMPT_NONE ||
-        a->help || a->menu_active || a->chooser_active ||
-        a->dir_active || a->relation_building ||
+        a->help || a->menu_active || a->dir_active ||
+        a->relation_building ||
         a->relation_ready_prompt || a->relations_large_prompt)
         return;
     b = app_buffer(a);
@@ -4763,6 +4811,7 @@ void app_sync_callflow(App *a)
 static void app_reload_project(App *a)
 {
     app_completion_close(a);
+    app_defs_close(a);
     char *root = a->project.root ? xstrdup(a->project.root) : NULL;
     Project np;
     ProgressCtx pctx;
@@ -4792,6 +4841,7 @@ static void app_reload_project(App *a)
     if (a->file_sel < 0)
         a->file_sel = 0;
     app_layout(a);
+    app_file_filter_reset(a);
     app_refresh_outline(a);
     app_view_clear(&a->view);
     a->live_context_file = -1;
@@ -4811,6 +4861,7 @@ static void app_reload_project(App *a)
 static void app_switch_buffer(App *a, int delta)
 {
     app_completion_close(a);
+    app_defs_close(a);
     completion_suppression_clear(a);
     int i;
     int next;
@@ -4833,6 +4884,7 @@ static void app_switch_buffer(App *a, int delta)
     if (a->file_sel < 0)
         a->file_sel = 0;
     app_layout(a);
+    file_selection_fix(a);
     app_refresh_outline(a);
     app_view_clear(&a->view);
     a->live_context_file = -1;
@@ -4913,7 +4965,8 @@ static void focus_project(App *a)
     if (fi >= 0)
         a->file_sel = fi;
     file_selection_fix(a);
-    app_set_status(a, "Project files: Up/Down select, Enter opens");
+    app_set_status(a,
+                   "Project files: type to filter, Up/Down select, Enter opens");
 }
 
 static void focus_context(App *a)
@@ -5330,12 +5383,108 @@ static void app_recent_touch(App *a, const char *root)
     a->recent_projects.count++;
 }
 
-static void app_save_state(App *a)
+static bool app_same_path(const char *a, const char *b)
+{
+    char *abs_a;
+    char *abs_b;
+    bool same;
+    if (!a || !b)
+        return false;
+    abs_a = path_abs(a);
+    abs_b = path_abs(b);
+    same = strcmp(abs_a, abs_b) == 0;
+    free(abs_a);
+    free(abs_b);
+    return same;
+}
+
+static void app_apply_saved_cursor(App *a, const StatePos *pos)
 {
     Buffer *b = app_buffer(a);
+    size_t off;
+    if (!b || !pos)
+        return;
+    off = pos->cursor > 0 ? (size_t)pos->cursor : 0;
+    if (off > b->len)
+        off = b->len;
+    buf_set_cursor(b, off);
+    b->goal_col = buf_visual_col(b, off);
+    app_layout(a);
+    app_ensure_visible(a);
+    app_update_info(a);
+}
+
+static void app_restore_cursor_for_file(App *a, const char *root,
+                                        const char *file)
+{
+    const StatePos *pos = state_position_find(&a->positions, root);
+    Buffer *b = app_buffer(a);
+    if (pos && b && b->path && app_same_path(b->path, pos->file) &&
+        app_same_path(b->path, file))
+        app_apply_saved_cursor(a, pos);
+}
+
+bool app_restore_project_position(App *a, const char *root)
+{
+    const StatePos *pos;
+    Buffer *b;
+    int fi;
+    if (!a || !root || !*root)
+        return false;
+    pos = state_position_find(&a->positions, root);
+    if (!pos || !pos->file || !*pos->file || !path_is_file(pos->file))
+        return false;
+    fi = project_file_index_of_path(&a->project, pos->file);
+    if (fi >= 0)
+        app_open_file_index(a, fi, 1, 0, false);
+    else
+        app_open_path(a, pos->file, 1, false);
+    b = app_buffer(a);
+    if (!b || !b->path || !app_same_path(b->path, pos->file))
+        return false;
+    app_apply_saved_cursor(a, pos);
+    return true;
+}
+
+static void app_remember_position(App *a)
+{
+    Buffer *b;
+    if (!a->project.root || !*a->project.root)
+        return;
+    b = app_buffer(a);
+    if (!b || !b->path)
+        return;
+    state_position_set(&a->positions, a->project.root, b->path, b->cursor);
+}
+
+static void app_open_default_file(App *a)
+{
+    int fi = -1;
+    size_t i;
+    for (i = 0; i < a->project.file_count; i++) {
+        if (strcmp(a->project.files[i].rel, "main.c") == 0) {
+            fi = (int)i;
+            break;
+        }
+    }
+    if (fi < 0 && a->project.file_count > 0)
+        fi = 0;
+    if (fi >= 0) {
+        app_open_file_index(a, fi, 1, 0, false);
+    } else {
+        app_view_clear(&a->view);
+        app_refresh_outline(a);
+    }
+}
+
+static void app_save_state(App *a)
+{
+    Buffer *b;
+    app_remember_position(a);
+    b = app_buffer(a);
     state_save(a->project.root, b ? b->path : NULL, b ? b->cursor : 0,
                b ? b->scroll_line : 0, b ? b->scroll_col : 0,
-               &a->recent_projects);
+               &a->recent_projects, &a->positions);
 }
 
 static bool app_change_project(App *a, const char *root, bool create)
@@ -5345,7 +5494,6 @@ static bool app_change_project(App *a, const char *root, bool create)
     char *err = NULL;
     bool from_cache = false;
     int i;
-    int open_fi = -1;
     if (!root || !*root) {
         app_set_status(a, "Empty project path");
         return false;
@@ -5377,7 +5525,7 @@ static bool app_change_project(App *a, const char *root, bool create)
         while (term_poll_key(&junk) > 0)
             ;
     }
-    app_chooser_close(a);
+    app_defs_close(a);
     app_clear_selection(a);
     a->context_sym = -1;
     a->live_context_file = -1;
@@ -5387,6 +5535,7 @@ static bool app_change_project(App *a, const char *root, bool create)
     a->pending_info_word[0] = '\0';
     a->pin_context = false;
     app_clear_highlight(a);
+    app_remember_position(a);
     for (i = 0; i < a->nbuf; i++)
         buf_free(a->bufs[i]);
     free(a->bufs);
@@ -5446,20 +5595,9 @@ static bool app_change_project(App *a, const char *root, bool create)
     a->locals_buf = -1;
     a->focus = FOCUS_EDITOR;
     app_layout(a);
-    for (i = 0; i < (int)a->project.file_count; i++) {
-        if (strcmp(a->project.files[i].rel, "main.c") == 0) {
-            open_fi = i;
-            break;
-        }
-    }
-    if (open_fi < 0 && a->project.file_count > 0)
-        open_fi = 0;
-    if (open_fi >= 0)
-        app_open_file_index(a, open_fi, 1, 0, false);
-    else {
-        app_view_clear(&a->view);
-        app_refresh_outline(a);
-    }
+    app_file_filter_reset(a);
+    if (!app_restore_project_position(a, a->project.root))
+        app_open_default_file(a);
     app_set_home(a);
     app_schedule_relations(a);
     app_recent_touch(a, a->project.root ? a->project.root : root);
@@ -7158,22 +7296,183 @@ static void app_handle_editor_key(App *a, KeyEvent *ev)
     }
 }
 
+static int file_list_rows(App *a)
+{
+    return SI_MAX(1, a->right_top_h - 1);
+}
+
+static int file_view_position(App *a, int fi)
+{
+    size_t i;
+
+    for (i = 0; i < a->file_view_count; i++) {
+        if (a->file_view[i] == fi)
+            return (int)i;
+    }
+    return -1;
+}
+
 static void file_selection_fix(App *a)
 {
-    int count = (int)a->project.file_count;
-    if (count <= 0) {
-        a->file_sel = 0;
+    int pos;
+    int rows = file_list_rows(a);
+
+    if (a->file_view_count == 0) {
         a->file_scroll = 0;
         return;
     }
-    if (a->file_sel < 0)
-        a->file_sel = 0;
-    if (a->file_sel >= count)
-        a->file_sel = count - 1;
-    if (a->file_sel < a->file_scroll)
-        a->file_scroll = a->file_sel;
-    if (a->file_sel >= a->file_scroll + SI_MAX(1, a->right_top_h))
-        a->file_scroll = a->file_sel - SI_MAX(1, a->right_top_h) + 1;
+    pos = file_view_position(a, a->file_sel);
+    if (pos < 0) {
+        size_t i;
+        int fallback = 0;
+
+        for (i = 0; i < a->file_view_count; i++) {
+            fallback = (int)i;
+            if (a->file_view[i] >= a->file_sel)
+                break;
+        }
+        pos = fallback;
+        a->file_sel = a->file_view[pos];
+    }
+    if (a->file_scroll < 0)
+        a->file_scroll = 0;
+    if (a->file_scroll > (int)a->file_view_count - 1)
+        a->file_scroll = (int)a->file_view_count - 1;
+    if (pos < a->file_scroll)
+        a->file_scroll = pos;
+    if (pos >= a->file_scroll + rows)
+        a->file_scroll = pos - rows + 1;
+}
+
+static int file_selected_position(App *a)
+{
+    int pos = file_view_position(a, a->file_sel);
+
+    return pos < 0 ? 0 : pos;
+}
+
+static void file_select_position(App *a, int pos)
+{
+    if (a->file_view_count == 0)
+        return;
+    if (pos < 0)
+        pos = 0;
+    if ((size_t)pos >= a->file_view_count)
+        pos = (int)a->file_view_count - 1;
+    a->file_sel = a->file_view[pos];
+    file_selection_fix(a);
+}
+
+static bool file_filter_char_eq(unsigned char a, unsigned char b)
+{
+    if (a >= 'A' && a <= 'Z')
+        a = (unsigned char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z')
+        b = (unsigned char)(b - 'A' + 'a');
+    return a == b;
+}
+
+static const char *file_basename(const char *rel)
+{
+    const char *p = strrchr(rel, '/');
+
+    return p ? p + 1 : rel;
+}
+
+static bool file_name_matches(const char *name, const char *filter)
+{
+    size_t j = 0;
+
+    while (*filter) {
+        unsigned char fc = (unsigned char)*filter++;
+
+        while (name[j] && !file_filter_char_eq((unsigned char)name[j], fc))
+            j++;
+        if (!name[j])
+            return false;
+        j++;
+    }
+    return true;
+}
+
+static void app_file_filter_rebuild(App *a)
+{
+    size_t i;
+    size_t n = 0;
+
+    if (a->file_view_cap < a->project.file_count) {
+        size_t cap = a->project.file_count < 64 ? 64 : a->project.file_count;
+        int *view = realloc(a->file_view, cap * sizeof(int));
+
+        if (!view) {
+            a->file_view_count = 0;
+            file_selection_fix(a);
+            return;
+        }
+        a->file_view = view;
+        a->file_view_cap = cap;
+    }
+    for (i = 0; i < a->project.file_count; i++) {
+        if (file_name_matches(file_basename(a->project.files[i].rel),
+                              a->file_filter))
+            a->file_view[n++] = (int)i;
+    }
+    a->file_view_count = n;
+    file_selection_fix(a);
+}
+
+void app_file_filter_reset(App *a)
+{
+    a->file_filter[0] = '\0';
+    a->file_filter_len = 0;
+    app_file_filter_rebuild(a);
+}
+
+static void app_file_filter_report(App *a)
+{
+    if (a->file_filter_len == 0) {
+        app_set_status(a, "File filter cleared");
+        return;
+    }
+    if (a->file_view_count == 0) {
+        app_set_status(a, "No files match \"%s\"", a->file_filter);
+        return;
+    }
+    app_set_status(a, "%lu of %lu files match \"%s\"",
+                   (unsigned long)a->file_view_count,
+                   (unsigned long)a->project.file_count, a->file_filter);
+}
+
+static void app_file_filter_append(App *a, const char *text, int len)
+{
+    int room = (int)sizeof(a->file_filter) - 1 - a->file_filter_len;
+
+    if (len <= 0 || len > room)
+        return;
+    memcpy(a->file_filter + a->file_filter_len, text, (size_t)len);
+    a->file_filter_len += len;
+    a->file_filter[a->file_filter_len] = '\0';
+    app_file_filter_rebuild(a);
+    app_file_filter_report(a);
+}
+
+static void app_file_filter_backspace(App *a)
+{
+    size_t prev;
+
+    if (a->file_filter_len <= 0)
+        return;
+    prev = utf8_prev(a->file_filter, (size_t)a->file_filter_len);
+    a->file_filter_len = (int)prev;
+    a->file_filter[a->file_filter_len] = '\0';
+    app_file_filter_rebuild(a);
+    app_file_filter_report(a);
+}
+
+static void app_file_filter_clear(App *a)
+{
+    app_file_filter_reset(a);
+    app_set_status(a, "File filter cleared");
 }
 
 static void app_handle_outline_key(App *a, KeyEvent *ev)
@@ -7223,42 +7522,50 @@ static void app_handle_outline_key(App *a, KeyEvent *ev)
 
 static void app_handle_file_key(App *a, KeyEvent *ev)
 {
-    int count = (int)a->project.file_count;
+    int pos;
+
     switch (ev->code) {
     case KEY_UP:
-        if (a->file_sel > 0)
-            a->file_sel--;
+        file_select_position(a, file_selected_position(a) - 1);
         break;
     case KEY_DOWN:
-        if (a->file_sel + 1 < count)
-            a->file_sel++;
+        file_select_position(a, file_selected_position(a) + 1);
         break;
     case KEY_PGUP:
-        a->file_sel -= SI_MAX(1, a->right_top_h - 1);
-        if (a->file_sel < 0)
-            a->file_sel = 0;
+        file_select_position(a, file_selected_position(a) -
+                                SI_MAX(1, file_list_rows(a) - 1));
         break;
     case KEY_PGDN:
-        a->file_sel += SI_MAX(1, a->right_top_h - 1);
-        if (a->file_sel >= count)
-            a->file_sel = count > 0 ? count - 1 : 0;
+        file_select_position(a, file_selected_position(a) +
+                                SI_MAX(1, file_list_rows(a) - 1));
         break;
     case KEY_HOME:
-        a->file_sel = 0;
+        file_select_position(a, 0);
         break;
     case KEY_END:
-        a->file_sel = count > 0 ? count - 1 : 0;
+        file_select_position(a, (int)a->file_view_count - 1);
         break;
     case KEY_ENTER:
-        if (a->file_sel >= 0 && a->file_sel < count)
-            app_open_file_index(a, a->file_sel, 1, 0, true);
-        else
-            app_set_status(a, "No source file selected");
+        if (a->file_view_count == 0) {
+            app_set_status(a, a->file_filter_len > 0
+                                   ? "No matching files"
+                                   : "No source file selected");
+        } else {
+            pos = file_view_position(a, a->file_sel);
+            if (pos < 0)
+                pos = 0;
+            app_open_file_index(a, a->file_view[pos], 1, 0, true);
+        }
+        break;
+    case KEY_BACKSPACE:
+        app_file_filter_backspace(a);
         break;
     case KEY_ESC:
         a->focus = FOCUS_EDITOR;
         break;
     default:
+        if (ev->code == KEY_CHAR && ev->len > 0)
+            app_file_filter_append(a, ev->text, ev->len);
         break;
     }
     file_selection_fix(a);
@@ -7838,30 +8145,47 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
             outline_selection_fix(a);
         } else if (x >= center_x && x < right_x) {
             if (row < a->top_h) {
+                Buffer *eb = app_buffer(a);
                 a->focus = FOCUS_EDITOR;
-                a->wheel_scrolling = true;
                 move_vertical(a, delta);
+                if (eb) {
+                    int line = buf_line_of_offset(eb, (size_t)eb->cursor);
+                    eb->cursor = (int)buf_line_start(eb, line);
+                    eb->goal_col = 0;
+                    app_ensure_visible(a);
+                }
                 sync_outline_to_cursor(a);
-                app_update_info(a);
+                a->suppress_live_info = true;
             } else if (row > a->top_h) {
-                int max_scroll;
+                int info_row = row - a->top_h - 1;
+                int list_rows = app_defs_list_rows(a);
                 a->focus = FOCUS_INFO;
-                app_update_info(a);
-                max_scroll = a->info_def_end - a->info_code_start + 1 -
-                             SI_MAX(1, a->bottom_h - 2);
-                if (max_scroll < 0)
-                    max_scroll = 0;
-                a->info_scroll += delta;
-                if (a->info_scroll < 0)
-                    a->info_scroll = 0;
-                if (a->info_scroll > max_scroll)
-                    a->info_scroll = max_scroll;
+                if (a->defs_active && info_row >= 0 &&
+                    info_row < list_rows) {
+                    a->defs_sel += button == 64 ? -1 : 1;
+                    app_defs_fix(a);
+                    app_defs_select(a);
+                } else {
+                    int max_scroll;
+                    int preview_rows = a->bottom_h - 2;
+                    app_update_info(a);
+                    if (a->defs_active)
+                        preview_rows -= app_defs_list_rows(a);
+                    max_scroll = a->info_def_end - a->info_code_start + 1 -
+                                 SI_MAX(1, preview_rows);
+                    if (max_scroll < 0)
+                        max_scroll = 0;
+                    a->info_scroll += delta;
+                    if (a->info_scroll < 0)
+                        a->info_scroll = 0;
+                    if (a->info_scroll > max_scroll)
+                        a->info_scroll = max_scroll;
+                }
             }
         } else if (a->rw > 0 && x > right_x) {
             if (row < a->right_top_h) {
-                a->file_sel += delta;
+                file_select_position(a, file_selected_position(a) + delta);
                 a->focus = FOCUS_PROJECT;
-                file_selection_fix(a);
             } else if (row > a->right_top_h) {
                 a->sym_sel += delta;
                 a->focus = FOCUS_CONTEXT;
@@ -7927,15 +8251,32 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
                        now - a->info_click_time <= 1 &&
                        abs(x - a->info_click_x) <= 2 &&
                        abs(y - a->info_click_y) <= 2;
+            int info_row = row - a->top_h - 1;
+            int list_rows = app_defs_list_rows(a);
             a->focus = FOCUS_INFO;
-            a->info_click_time = now;
-            a->info_click_x = x;
-            a->info_click_y = y;
-            if (dbl)
-                app_jump_info_definition(a);
-            else
-                app_set_status(a,
-                    "Symbol info selected: double-click to edit definition");
+            if (a->defs_active && info_row >= 0 &&
+                info_row < list_rows) {
+                int idx = a->defs_scroll + info_row;
+                if (idx >= 0 && (size_t)idx < a->defs_count) {
+                    a->defs_sel = idx;
+                    app_defs_fix(a);
+                    app_defs_select(a);
+                }
+                a->info_click_time = now;
+                a->info_click_x = x;
+                a->info_click_y = y;
+                if (dbl)
+                    app_jump_info_definition(a);
+            } else {
+                a->info_click_time = now;
+                a->info_click_x = x;
+                a->info_click_y = y;
+                if (dbl)
+                    app_jump_info_definition(a);
+                else
+                    app_set_status(a,
+                        "Symbol info selected: double-click to edit definition");
+            }
         }
         return;
     }
@@ -7948,17 +8289,25 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
             return;
         }
         if (row < a->right_top_h) {
-            int idx = a->file_scroll + row;
-            if (idx >= 0 && (size_t)idx < a->project.file_count) {
-                bool same = a->focus == FOCUS_PROJECT &&
-                            a->file_sel == idx;
-                a->file_sel = idx;
+            if (row == 0) {
                 a->focus = FOCUS_PROJECT;
-                file_selection_fix(a);
-                if (same)
-                    app_open_file_index(a, idx, 1, 0, true);
-                else
-                    app_set_status(a, "File selected: Enter opens");
+                app_set_status(a,
+                    "File filter: type to narrow, Enter opens");
+            } else {
+                int vr = a->file_scroll + row - 1;
+                if (vr >= 0 && (size_t)vr < a->file_view_count) {
+                    int idx = a->file_view[vr];
+                    bool same = a->focus == FOCUS_PROJECT &&
+                                a->file_sel == idx;
+                    a->file_sel = idx;
+                    a->focus = FOCUS_PROJECT;
+                    file_selection_fix(a);
+                    if (same)
+                        app_open_file_index(a, idx, 1, 0, true);
+                    else
+                        app_set_status(a,
+                            "File selected: Enter opens, type to filter");
+                }
             }
         } else if (row > a->right_top_h) {
             int idx;
@@ -7988,9 +8337,7 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
 
 static void app_handle_key(App *a, KeyEvent *ev)
 {
-    if (ev->code != KEY_MOUSE ||
-        (ev->mouse_button != 64 && ev->mouse_button != 65))
-        a->wheel_scrolling = false;
+    a->suppress_live_info = false;
     if (a->minimized) {
         if (ev->code != KEY_MOUSE ||
             (ev->mouse_button == 0 && !ev->mouse_release)) {
@@ -8057,10 +8404,6 @@ static void app_handle_key(App *a, KeyEvent *ev)
     }
     if (a->menu_active) {
         app_menu_handle(a, ev);
-        return;
-    }
-    if (a->chooser_active) {
-        app_chooser_handle(a, ev);
         return;
     }
     if (a->prompt != PROMPT_NONE) {
@@ -8253,13 +8596,36 @@ static void app_handle_key(App *a, KeyEvent *ev)
         return;
     }
     if (ev->code == KEY_TAB) {
-        if (a->focus == FOCUS_EDITOR)
-            editor_tab(a);
-        else
+        if (a->focus == FOCUS_EDITOR) {
+            if (a->defs_active &&
+                (a->maximized || !app_defs_matches_cursor(a))) {
+                app_defs_close(a);
+                editor_tab(a);
+            } else if (a->defs_active) {
+                a->focus = FOCUS_INFO;
+                app_defs_fix(a);
+                app_set_status(a,
+                    "Definition candidates: Up/Down preview, Esc closes");
+            } else {
+                editor_tab(a);
+            }
+        } else {
             app_focus_next(a);
+        }
         return;
     }
     if (ev->code == KEY_ESC) {
+        if (a->defs_active) {
+            app_defs_close(a);
+            if (a->focus == FOCUS_INFO)
+                a->focus = FOCUS_EDITOR;
+            app_set_status(a, "Definition candidates closed");
+            return;
+        }
+        if (a->focus == FOCUS_PROJECT && a->file_filter_len > 0) {
+            app_file_filter_clear(a);
+            return;
+        }
         if (a->focus == FOCUS_EDITOR)
             completion_suppress_at_cursor(a);
         a->focus = FOCUS_EDITOR;
@@ -8277,8 +8643,30 @@ static void app_handle_key(App *a, KeyEvent *ev)
         app_handle_symbol_key(a, ev);
         break;
     case FOCUS_INFO:
-        if (ev->code == KEY_ESC || ev->code == KEY_CTRL_F4) {
-            a->focus = FOCUS_EDITOR;
+        if (a->defs_active) {
+            int rows = app_defs_list_rows(a);
+            if (rows < 1)
+                rows = 1;
+            if (ev->code == KEY_UP) {
+                a->defs_sel--;
+            } else if (ev->code == KEY_DOWN) {
+                a->defs_sel++;
+            } else if (ev->code == KEY_PGUP) {
+                a->defs_sel -= rows;
+            } else if (ev->code == KEY_PGDN) {
+                a->defs_sel += rows;
+            } else if (ev->code == KEY_HOME) {
+                a->defs_sel = 0;
+            } else if (ev->code == KEY_END) {
+                a->defs_sel = (int)a->defs_count - 1;
+            } else if (ev->code == KEY_ENTER) {
+                app_defs_select(a);
+                break;
+            } else {
+                break;
+            }
+            app_defs_fix(a);
+            app_defs_select(a);
         } else if (ev->code == KEY_UP || ev->code == KEY_PGUP ||
                    ev->code == KEY_DOWN || ev->code == KEY_PGDN ||
                    ev->code == KEY_HOME || ev->code == KEY_END) {
@@ -8534,16 +8922,18 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
     memset(&a, 0, sizeof(a));
     memset(&project, 0, sizeof(project));
     strlist_init(&a.recent_projects);
+    state_positions_init(&a.positions);
     a.active = -1;
     a.active_project_file = -1;
     a.pending_info_sym = -1;
     a.prompt = PROMPT_NONE;
     a.focus = FOCUS_EDITOR;
     app_use_theme(&a, theme);
-    state_load(NULL, NULL, NULL, &a.recent_projects);
+    state_load(NULL, NULL, NULL, &a.recent_projects, &a.positions);
 
     if (!term_init(&err)) {
         fprintf(stderr, "si: %s\n", err ? err : "cannot initialize terminal");
+        state_positions_free(&a.positions);
         strlist_free(&a.recent_projects);
         free(err);
         return 2;
@@ -8558,6 +8948,7 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
             term_shutdown();
             fprintf(stderr, "si: %s\n", err ? err : "cannot index project");
             free(err);
+            state_positions_free(&a.positions);
             strlist_free(&a.recent_projects);
             project_free(&project);
             return 1;
@@ -8573,6 +8964,7 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
             project_cache_save(&a.project, NULL);
         app_rebuild_globals(&a);
         app_layout(&a);
+        app_file_filter_reset(&a);
 
         if (initial_file && *initial_file) {
             int fi = project_file_index_of_path(&a.project, initial_file);
@@ -8582,13 +8974,13 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
                 app_open_file_index(&a, fi, 1, 0, false);
             else
                 app_open_path(&a, initial_file, 1, false);
+            if (initial_cursor <= 0)
+                app_restore_cursor_for_file(&a, root, initial_file);
+        } else if (!app_restore_project_position(&a, root)) {
+            app_open_default_file(&a);
         }
-        if (!app_buffer(&a)) {
-            if (a.project.file_count > 0)
-                app_open_file_index(&a, 0, 1, 0, false);
-            else
-                app_refresh_outline(&a);
-        }
+        if (!app_buffer(&a))
+            app_open_default_file(&a);
         if (a.view.kind == VIEW_NONE)
             app_refresh_outline(&a);
 
@@ -8735,18 +9127,14 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
             buf_free(a.bufs[i]);
         free(a.bufs);
     }
+    free(a.file_view);
     app_view_clear(&a.view);
     free(a.view.items);
     free(a.call_boxes);
     app_view_clear(&a.outline);
     free(a.outline.items);
     buf_free(a.info_buffer);
-    {
-        size_t ci;
-        for (ci = 0; ci < a.chooser_count; ci++)
-            free(a.chooser_items[ci].code);
-        free(a.chooser_items);
-    }
+    free(a.defs_items);
     {
         size_t di;
         for (di = 0; di < a.dir_count; di++)
@@ -8761,6 +9149,7 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
         }
         free(a.locals);
     }
+    state_positions_free(&a.positions);
     strlist_free(&a.recent_projects);
     strlist_free(&a.globals);
     strlist_free(&a.types);

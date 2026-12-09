@@ -228,7 +228,7 @@ or quick checks:
 | `F2` / `Ctrl+B` | Focus the file outline on the left |
 | `Ctrl+F3` | Focus CALL FLOW in the bottom right |
 | `Ctrl+F4` / `Esc` | Focus the editor |
-| `F7` | Focus the PROJECT FILES list in the top right |
+| `F7` | Focus the PROJECT FILES filter/list in the top right |
 | `Tab` / `Shift+Tab` | Cycle through the five panels |
 | `Ctrl+T` | Cycle focus |
 | `Alt/Option+M` | Open the top drop-down menu |
@@ -239,6 +239,13 @@ or quick checks:
 | `Alt/Option+←/→` | Navigate back / forward |
 | `F9` / `Shift+F9` | Next / previous open file |
 | `Ctrl+Q` | Quit (asks first if there are unsaved files) |
+
+When the PROJECT FILES pane is focused, typing filters the list by file name
+using subsequence matching (for example `abc` matches `axbnc.c`). `Backspace`
+edits the filter, `Esc` clears it, and a second `Esc` returns to the editor.
+
+While the editor has focus, `Tab` inserts a tab. When a definition candidate list is
+active, `Tab` focuses that list instead; `Esc` closes the list and returns to editing.
 
 ### Search and jump
 
@@ -271,7 +278,7 @@ or quick checks:
 | `Ctrl+←/→` | Move by word |
 | `Ctrl+Home/End` | Start / end of file |
 | `Ctrl+A` / mouse drag + `Ctrl+C/V` | Select all, select text, copy, paste |
-| Mouse wheel / `PgUp` / `PgDn` | Scroll the CODE panel or lists |
+| Mouse wheel / `PgUp` / `PgDn` | Scroll the CODE panel or lists; wheel in the editor parks the cursor at the line start and skips the symbol refresh |
 
 ### Completion list
 
@@ -338,6 +345,14 @@ full semantic analysis.
   `~/.si-c-state` and shows the list; it does not open a project automatically.
 - `recent=` lines in `~/.si-c-state` store project history, ordered by most recent use; a
   legacy `root=` is automatically migrated as the first history entry.
+- `pos=` lines in `~/.si-c-state` remember the active file and cursor for each
+  project (up to 64 projects, most recent first). Opening a project from the
+  command line, the recent-project list, or `Ctrl+O` restores that file and
+  cursor. If the remembered file no longer exists, `main.c` (or the first file)
+  opens instead.
+- Within the same project root, a command-line file wins: `./si src/foo.c`
+  restores the cursor only when `foo.c` is the remembered file for that root;
+  a different explicit file opens at line 1.
 - Adding or removing files does not trigger an incremental scan; press `F5` to force a
   rebuild.
 
@@ -362,7 +377,9 @@ bottom-right shows:
 - boxes use `Class::method` / `ns::Class::method` qualified names to avoid confusion
   between same-named methods;
 - at most 8 levels and 200 nodes, with cycle detection;
-- same-named functions trigger a `SELECT DEFINITION` chooser;
+- same-named definitions appear as a non-modal candidate list in the CODE panel;
+  `Tab` focuses it from the editor, `Up` / `Down` previews each candidate, and
+  `Esc` closes it;
 - pressing `Ctrl+R` directly also refreshes the context of the current symbol.
 
 When the relation tables have not been built, CALL FLOW shows `RELATION INDEX NOT BUILT`
@@ -371,9 +388,15 @@ and `Press Alt/Option+R to build call/variable tables`; it does not rebuild sile
 ### Symbol info / CODE panel
 
 - Shows the current symbol's kind, defining file, defining line, and source snippet.
+- When several definitions share the current name, the CODE panel shows a candidate
+  list above the preview. `Tab` from the editor focuses the list, `Up` / `Down`
+  switches the preview and CALL FLOW, `Enter` only previews, `Esc` closes the list,
+  and double-click jumps to the selected definition.
+- Type definitions (struct / union / enum / class / typedef) show their full declaration
+  body, clipped to the panel height and scrollable when longer.
 - The file location and identifiers in the defining code use a highlighted background.
-- Long functions can be scrolled with `PgUp` / `PgDn` / the wheel; the two identity lines
-  at the top stay visible.
+- Long functions and type definitions can be scrolled with `PgUp` / `PgDn` / the wheel;
+  the two identity lines at the top stay visible.
 - Double-click in the CODE panel to jump the editor to the definition.
 - Globals, locals, function parameters, and struct members all resolve to their
   declaration/definition.
@@ -436,17 +459,14 @@ Format: [c] current file  [a] all files  [Esc] cancel
   key to restore. `□` maximizes the editor (hides the side panes and CODE pane); the button
   becomes `❐` and clicking it restores the five-pane layout.
 - Click any panel to focus it; click again to open a file/jump to a symbol.
-- The wheel scrolls the editor/lists under the pointer. Scrolling the editor never opens
-  the automatic definition chooser: when the cursor passes a name with several
-  definitions, the first one is shown until you explicitly request the chooser
-  (`Ctrl+R` or a click).
 - Completion list: single-click selects, double-click accepts, the wheel scrolls; clicking
   outside the list closes it.
 - Right-click in the editor opens the Copy/Paste menu; right-click elsewhere opens the
   main menu.
 - Drag to select text, `Ctrl+A` to select the whole file (the editor pane is
-  painted in the selection color), `Ctrl+C` to copy, `Ctrl+V` to paste; copying
-  also writes to the OSC52 system clipboard.
+  painted in the selection color), `Ctrl+C` to copy, `Ctrl+V` to paste; pasting
+  replaces the current selection, and copying also writes to the OSC52 system
+  clipboard.
 - All four splitters are draggable; hovering shows handles and the ratio.
 - For the terminal's own text selection, hold `Shift` while dragging (common behavior in
   GNOME Terminal and others).
@@ -487,9 +507,9 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 364 checks, 0 failures
+test_core: 388 checks, 0 failures
 test_keys:  32 checks, 0 failures
-ui_smoke:  408 checks, 0 failures
+ui_smoke:  477 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this
@@ -513,8 +533,8 @@ for development and testing and is not a primary target platform.
   and do not include unsaved changes.
 - The file outline is not re-parsed after every keystroke; it updates after saving,
   reopening, or `F5`.
-- The recent project list records only project roots; selecting one opens `main.c` or the
-  first file and does not restore the previously open file and cursor for that project.
+- Per-project restoration remembers only the active file and cursor; it does not restore
+  multiple open buffers, panel focus, split sizes, or search history.
 - The caller tree is limited to 8 levels and 200 nodes; there is no overload/virtual-function
   resolution and no complete inheritance graph (completion merges only direct base members).
 - CALL FLOW `[ref]` recognizes only direct function-value references inside function
@@ -531,8 +551,10 @@ for development and testing and is not a primary target platform.
   return types of ordinary/member functions, but performs no overload resolution and does
   not infer template-dependent return types or the element type of a range-`for`; if the
   type cannot be resolved, no list is shown.
-- For very long functions, the CODE preview shows only a window; scroll with the wheel /
-  `PgUp` / `PgDn`.
+- For long functions and type definitions, the CODE preview shows only a window; scroll
+  with the wheel / `PgUp` / `PgDn`.
+- The definition candidate list follows the cursor and never opens a modal window; it
+  also does not take keys away from the compile output window.
 - Mouse drag selection and ordinary line editing are available, but there is no column
   selection, multiple cursors, split view, LSP, ctags import, or persistent symbol database.
 - Compilation uses the project Makefile when present; otherwise it runs a simple direct

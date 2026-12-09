@@ -114,11 +114,6 @@ typedef struct {
 } LocalVar;
 
 typedef struct {
-    int sym_index;
-    char *code;
-} ChooserItem;
-
-typedef struct {
     const char *name;
     const char *detail;
     unsigned char group;
@@ -143,6 +138,7 @@ enum {
 typedef struct {
     Project project;
     StrList recent_projects;
+    StatePosList positions;
     StrList globals;
     StrList types;
     StrList macros;
@@ -162,6 +158,11 @@ typedef struct {
     int outline_scroll;
     int file_sel;
     int file_scroll;
+    char file_filter[128];
+    int file_filter_len;
+    int *file_view;
+    size_t file_view_count;
+    size_t file_view_cap;
     int sym_sel;
     int sym_scroll;
     int context_scroll; /* row offset of the CALL FLOW graph */
@@ -171,10 +172,9 @@ typedef struct {
     int live_context_file;
     int live_context_line;
     char live_context_word[128];
+    bool suppress_live_info; /* wheel scroll keeps info/CALL FLOW idle */
     int pending_info_sym;
     char pending_info_word[128];
-    /* Mouse wheel browsing must not open the auto definition chooser. */
-    bool wheel_scrolling;
     long info_click_time;
     int info_click_x;
     int info_click_y;
@@ -187,12 +187,12 @@ typedef struct {
     View outline;
     View view;
 
-    bool chooser_active;
-    ChooserItem *chooser_items;
-    size_t chooser_count;
-    char chooser_word[128];
-    int chooser_sel;
-    int chooser_scroll;
+    bool defs_active;
+    int *defs_items;
+    size_t defs_count;
+    char defs_word[128];
+    int defs_sel;
+    int defs_scroll;
     int context_sym;
     bool pin_context;
 
@@ -381,12 +381,15 @@ void app_set_status(App *a, const char *fmt, ...);
 void app_view_clear(View *v);
 void app_refresh_outline(App *a);
 void app_update_info(App *a);
+int app_defs_list_rows(App *a);
 void app_rebuild_locals(App *a);
 bool app_local_in_scope(App *a, int line, const char *name, size_t len);
 void app_show_context(App *a);
 void app_sync_callflow(App *a);
 void app_rebuild_globals(App *a);
+bool app_restore_project_position(App *a, const char *root);
 void app_layout(App *a);
+void app_file_filter_reset(App *a);
 void app_ensure_visible(App *a);
 Buffer *app_buffer(App *a);
 int app_active_file_index(App *a);

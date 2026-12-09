@@ -701,7 +701,7 @@ static void test_state(void)
     strlist_push(&recent, "/tmp/si-project-a");
     strlist_push(&recent, "/tmp/si-project-b");
     check(state_save("/tmp/si-project-a", "/tmp/si-project-a/main.c",
-                     12, 3, 4, &recent),
+                     12, 3, 4, &recent, NULL),
           "state save with history");
     {
         char *saved_root = NULL;
@@ -709,7 +709,7 @@ static void test_state(void)
         int cursor = -1;
         StrList loaded;
         strlist_init(&loaded);
-        check(state_load(&saved_root, &saved_file, &cursor, &loaded),
+        check(state_load(&saved_root, &saved_file, &cursor, &loaded, NULL),
               "state load with history");
         check(saved_root &&
                   strcmp(saved_root, "/tmp/si-project-a") == 0,
@@ -729,13 +729,13 @@ static void test_state(void)
         free(saved_file);
         strlist_free(&loaded);
     }
-    check(state_save(NULL, NULL, 0, 0, 0, &recent),
+    check(state_save(NULL, NULL, 0, 0, 0, &recent, NULL),
           "state save without project");
     {
         char *saved_root = NULL;
         StrList loaded;
         strlist_init(&loaded);
-        check(state_load(&saved_root, NULL, NULL, &loaded),
+        check(state_load(&saved_root, NULL, NULL, &loaded, NULL),
               "state load without project");
         check(saved_root == NULL, "empty state root");
         check(loaded.count == 2, "empty state keeps history");
@@ -748,10 +748,10 @@ static void test_state(void)
         strlist_init(&dup);
         strlist_push(&dup, "/tmp/si-project-a");
         strlist_push(&dup, "/tmp/si-project-a");
-        check(state_save(NULL, NULL, 0, 0, 0, &dup),
+        check(state_save(NULL, NULL, 0, 0, 0, &dup, NULL),
               "state save duplicate history");
         strlist_init(&loaded);
-        check(state_load(NULL, NULL, NULL, &loaded),
+        check(state_load(NULL, NULL, NULL, &loaded, NULL),
               "state load duplicate history");
         check(loaded.count == 1, "state history deduplicated");
         strlist_free(&dup);
@@ -766,12 +766,142 @@ static void test_state(void)
             fclose(f);
         }
         strlist_init(&loaded);
-        check(state_load(NULL, NULL, NULL, &loaded),
+        check(state_load(NULL, NULL, NULL, &loaded, NULL),
               "legacy state load");
         check(loaded.count == 1 &&
                   strcmp(loaded.items[0], "/tmp/si-legacy") == 0,
               "legacy root becomes recent");
         strlist_free(&loaded);
+    }
+    {
+        StatePosList positions;
+        const StatePos *p;
+        size_t i;
+
+        state_positions_init(&positions);
+        state_position_set(&positions, "/tmp/si-project-a",
+                           "/tmp/si-project-a/main.c", 12);
+        state_position_set(&positions, "/tmp/si-project-b",
+                           "/tmp/si-project-b/util.c", 7);
+        check(positions.count == 2, "position list count");
+        check(state_save("/tmp/si-project-a", "/tmp/si-project-a/main.c",
+                         12, 0, 0, &recent, &positions),
+              "state save positions");
+        {
+            StatePosList loaded;
+            state_positions_init(&loaded);
+            check(state_load(NULL, NULL, NULL, NULL, &loaded),
+                  "state load positions");
+            check(loaded.count == 2, "position round-trip count");
+            check(loaded.count > 0 && loaded.items[0].root &&
+                      strcmp(loaded.items[0].root, "/tmp/si-project-b") == 0,
+                  "newest loaded position is first");
+            p = state_position_find(&loaded, "/tmp/si-project-a");
+            check(p != NULL && p->cursor == 12 && p->file &&
+                      strcmp(p->file, "/tmp/si-project-a/main.c") == 0,
+                  "position a round-trip");
+            p = state_position_find(&loaded, "/tmp/si-project-b");
+            check(p != NULL && p->cursor == 7 && p->file &&
+                      strcmp(p->file, "/tmp/si-project-b/util.c") == 0,
+                  "position b round-trip");
+            state_position_set(&loaded, "/tmp/si-project-a",
+                               "/tmp/si-project-a/util.h", 99);
+            p = state_position_find(&loaded, "/tmp/si-project-a");
+            check(loaded.count == 2 && p && p->cursor == 99 && p->file &&
+                      strcmp(p->file, "/tmp/si-project-a/util.h") == 0,
+                  "position overwrite updates and keeps count");
+            check(loaded.count > 0 && loaded.items[0].root &&
+                      strcmp(loaded.items[0].root, "/tmp/si-project-a") == 0,
+                  "overwritten position moves to front");
+            state_positions_free(&loaded);
+        }
+        state_position_set(&positions, "/tmp/si-special%root",
+                           "/tmp/si-special/a\tb%c.c", 5);
+        check(state_save(NULL, NULL, 0, 0, 0, &recent, &positions),
+              "state save escaped positions");
+        {
+            StatePosList loaded;
+            state_positions_init(&loaded);
+            check(state_load(NULL, NULL, NULL, NULL, &loaded),
+                  "state load escaped positions");
+            p = state_position_find(&loaded, "/tmp/si-special%root");
+            check(p != NULL && p->cursor == 5 && p->file &&
+                      strcmp(p->file, "/tmp/si-special/a\tb%c.c") == 0,
+                  "position special characters round-trip");
+            state_positions_free(&loaded);
+        }
+        {
+            StatePosList many;
+            char *newest;
+            state_positions_init(&many);
+            for (i = 0; i < SI_MAX_STATE_POSITIONS + 3; i++) {
+                char *root = xasprintf("/tmp/si-cap-%lu",
+                                       (unsigned long)i);
+                char *file = xasprintf("%s/main.c", root);
+                state_position_set(&many, root, file, (int)i);
+                free(root);
+                free(file);
+            }
+            check(many.count == SI_MAX_STATE_POSITIONS,
+                  "position list is capped");
+            check(state_position_find(&many, "/tmp/si-cap-0") == NULL,
+                  "oldest position is evicted");
+            newest = xasprintf("/tmp/si-cap-%lu",
+                               (unsigned long)(SI_MAX_STATE_POSITIONS + 2));
+            check(state_position_find(&many, newest) != NULL,
+                  "newest position survives");
+            free(newest);
+            state_positions_free(&many);
+        }
+        {
+            FILE *f = fopen(path, "wb");
+            StatePosList loaded;
+            check(f != NULL, "legacy position state writable");
+            if (f) {
+                fprintf(f, "root=/tmp/si-legacy-pos\n"
+                           "file=/tmp/si-legacy-pos/main.c\n"
+                           "cursor=42\n");
+                fclose(f);
+            }
+            state_positions_init(&loaded);
+            check(state_load(NULL, NULL, NULL, NULL, &loaded),
+                  "legacy position state load");
+            p = state_position_find(&loaded, "/tmp/si-legacy-pos");
+            check(p != NULL && p->cursor == 42 && p->file &&
+                      strcmp(p->file, "/tmp/si-legacy-pos/main.c") == 0,
+                  "legacy position is synthesized");
+            state_positions_free(&loaded);
+        }
+        {
+            FILE *f = fopen(path, "wb");
+            StatePosList loaded;
+            state_positions_init(&loaded);
+            check(f != NULL, "malformed position state writable");
+            if (f) {
+                fprintf(f, "pos=bad-without-tabs\n"
+                           "root=/tmp/si-malformed\n"
+                           "file=/tmp/si-malformed/main.c\n"
+                           "cursor=9\n");
+                fclose(f);
+            }
+            check(state_load(NULL, NULL, NULL, NULL, &loaded),
+                  "malformed position state load");
+            check(state_position_find(&loaded, "/tmp/si-malformed") != NULL,
+                  "malformed pos line does not hide legacy record");
+            state_positions_free(&loaded);
+        }
+        check(state_save(NULL, NULL, 0, 0, 0, &recent, &positions),
+              "state save keeps positions without project");
+        {
+            StatePosList loaded;
+            state_positions_init(&loaded);
+            check(state_load(NULL, NULL, NULL, NULL, &loaded),
+                  "state load keeps positions without project");
+            check(loaded.count >= 3,
+                  "positions survive empty project save");
+            state_positions_free(&loaded);
+        }
+        state_positions_free(&positions);
     }
 
     remove(path);

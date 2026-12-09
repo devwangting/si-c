@@ -372,7 +372,10 @@ typedef struct App {
     NavLoc home;              /* 首次打开位置，供 Forward 尽头回退 */
 
     bool menu_active;         /* 顶端下拉菜单是否展开 */
-    bool chooser_active;      /* 同名函数选择框 */
+    bool defs_active;         /* 同名定义候选列表 */
+    int *defs_items;
+    size_t defs_count;
+    int defs_sel;
     bool dir_active;          /* 打开/新建项目目录选择框 */
     ...
 } App;
@@ -796,14 +799,13 @@ static void move_vertical(App *a, int delta)
 }
 </code></pre></div>
 <h3>5.3 按键分发</h3>
-<p><code>app_handle_key()</code> 按优先级处理：帮助 → 目录选择 → 菜单 → 同名函数选择 → 提示框 → 鼠标 → 全局快捷键 → 当前焦点面板。</p>
+<p><code>app_handle_key()</code> 按优先级处理：帮助 → 目录选择 → 菜单 → 提示框 → 鼠标 → 全局快捷键 → 当前焦点面板；同名定义候选列表不拦截模态按键。</p>
 <div class="flowcard"><div class="flowhead">事件分发优先级</div><pre class="flow">
 KeyEvent
   │
   ├─ help 打开?           → 关闭帮助
   ├─ dir picker 打开?     → 目录浏览
   ├─ menu 打开?           → 菜单导航
-  ├─ chooser 打开?        → 同名函数选择
   ├─ prompt 打开?         → 输入框
   ├─ 鼠标事件?            → 命中面板/拖动/选择
   ├─ 全局快捷键?          → F10/F11、F6、Ctrl+O/N/S/A/F/H/Q...
@@ -812,7 +814,7 @@ KeyEvent
         ├─ FOCUS_OUTLINE → 大纲列表
         ├─ FOCUS_PROJECT → 文件列表
         ├─ FOCUS_CONTEXT → 调用链
-        └─ FOCUS_INFO    → CODE 滚动
+        └─ FOCUS_INFO    → CODE 滚动 / 同名定义候选选择
 </pre></div></section>
 <section id="render">
 <h2>6. 屏幕渲染：render.c</h2>
@@ -839,7 +841,6 @@ void app_render(App *a)
         draw_status(a, &amp;out);
 
         if (a-&gt;menu_active) draw_menu(a, &amp;out);
-        if (a-&gt;chooser_active) draw_chooser(a, &amp;out);
         if (a-&gt;dir_active) draw_dir_picker(a, &amp;out);
         if (a-&gt;help) draw_help(a, &amp;out);
     }
@@ -1138,8 +1139,8 @@ bool app_local_in_scope(App *a, int line,
 <p><code>app_refresh_outline()</code> 从当前文件的符号区间生成 <code>View</code>，按源码行号排序；选中项跟随编辑器光标。</p>
 <h3>8.2 CODE 面板</h3>
 <p><code>app_update_info()</code> 找光标下标识符，解析符号/局部变量，打开定义文件（如果不在当前 Buffer），设置 <code>info_code_start</code>/<code>info_def_end</code>。顶部固定两行显示符号种类、名字、定义位置。</p>
-<h3>8.3 调用链与同名函数选择</h3>
-<p>点击函数名时，如果项目里存在多个同名函数定义，打开 <code>SELECT DEFINITION</code> 选择框。确认后把调用链固定到指定符号；点击调用者时跳到真实调用点。CALL FLOW 方框通过 <code>symbol_short_name()</code> 显示 <code>Class::method</code> 或 <code>ns::Class::method</code>，同名方法不再只能靠文件名区分。</p>
+<h3>8.3 调用链与同名定义候选列表</h3>
+<p>点击函数名时，如果项目里存在多个同名函数定义，CODE 面板上半部显示非模态候选列表，下半部预览当前候选。Tab 从编辑器聚焦列表，上下键切换候选并同步预览和 CALL FLOW；Enter 只预览，双击跳转；Esc 关闭列表。CALL FLOW 方框通过 <code>symbol_short_name()</code> 显示 <code>Class::method</code> 或 <code>ns::Class::method</code>，同名方法不再只能靠文件名区分。</p>
 <h3>8.4 菜单与项目选择</h3>
 <p>顶端菜单是 <code>app_menu_*</code> + <code>draw_menu()</code>；项目目录选择是 <code>dir_picker_*</code> + <code>draw_dir_picker()</code>。打开项目时浏览目录，新建项目先选父目录再输入名字。</p>
 <h3>8.5 变量补全</h3>
@@ -1159,7 +1160,7 @@ bool app_local_in_scope(App *a, int line,
 <tr><td>全局变量没有颜色</td><td>空白和标识符 span 被合并，语义阶段看到的是带空格的一整段</td><td>普通 span 不再合并，逐个标识符判断</td></tr>
 <tr><td>同名局部变量仍显示全局红色</td><td>语义颜色只查全局表，没有作用域判断</td><td>建立函数级 <code>LocalVar</code> 表，局部优先</td></tr>
 <tr><td>调用链出现很多重复 main</td><td>用“所有同名引用”推调用者，变量同名也变成边；递归没有全局去重</td><td>扫描函数体内直接调用 <code>name(</code> 和函数值引用；边保存位置；<code>[ref]</code> 标记；seen 去重</td></tr>
-<tr><td>同名函数无法区分</td><td>按名字查符号只返回第一个</td><td>收集所有定义，弹 <code>SELECT DEFINITION</code>，选完固定 context_sym</td></tr>
+<tr><td>同名函数无法区分</td><td>按名字查符号只返回第一个</td><td>收集所有定义，在 CODE 面板列候选；切换时同步预览/CALL FLOW，不再弹模态框</td></tr>
 <tr><td>点击调用链跳到函数开头</td><td>节点只保存函数定义位置</td><td>CallEdge 记录调用点 file/line/col，节点位置用调用点</td></tr>
 <tr><td>光标渲染时到处闪</td><td>整帧绘制过程中真实终端光标可见，被每个 sgr_move 带着跑</td><td>绘制前 <code>?25l</code> 隐藏，结束后定位再 <code>?25h</code></td></tr>
 <tr><td>整帧撕裂/闪屏</td><td>终端逐条处理转义序列，可能显示半帧</td><td>使用同步输出 <code>?2026h</code>/<code>?2026l</code></td></tr>
@@ -1212,7 +1213,7 @@ bool app_local_in_scope(App *a, int line,
 <tr><td>app.c:3450</td><td>app_completion_accept</td><td>替换当前标识符并关闭列表</td></tr>
 <tr><td>app.c:3541</td><td>app_completion_handle_mouse</td><td>补全列表的鼠标命中/双击/滚轮</td></tr>
 <tr><td>app.c:3823</td><td>app_update_info</td><td>更新 CODE 面板的符号/定义/代码范围</td></tr>
-<tr><td>app.c:4517</td><td>app_show_context</td><td>构建调用链或同名函数选择</td></tr>
+<tr><td>app.c:4517</td><td>app_show_context</td><td>构建调用链或同名定义候选列表</td></tr>
 <tr><td>app.c:5173</td><td>app_change_project</td><td>切换项目，关闭旧 Buffer，重新索引</td></tr>
 <tr><td>app.c:6272</td><td>app_handle_editor_key</td><td>编辑器的按键命令</td></tr>
 <tr><td>app.c:6631</td><td>editor_offset_at</td><td>鼠标坐标 → Buffer 字节偏移</td></tr>

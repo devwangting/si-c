@@ -750,7 +750,169 @@ char *state_path(void)
     return path_join(home, ".si-c-state");
 }
 
-bool state_load(char **root, char **file, int *cursor, StrList *recent)
+/* ------------------------------------------------------------------ */
+/* Per-project saved positions                                         */
+/* ------------------------------------------------------------------ */
+
+void state_positions_init(StatePosList *l)
+{
+    if (!l)
+        return;
+    l->items = NULL;
+    l->count = 0;
+    l->cap = 0;
+}
+
+void state_positions_free(StatePosList *l)
+{
+    size_t i;
+    if (!l)
+        return;
+    for (i = 0; i < l->count; i++) {
+        free(l->items[i].root);
+        free(l->items[i].file);
+    }
+    free(l->items);
+    l->items = NULL;
+    l->count = 0;
+    l->cap = 0;
+}
+
+const StatePos *state_position_find(const StatePosList *l, const char *root)
+{
+    char *abs;
+    size_t i;
+    if (!l || !root || !*root)
+        return NULL;
+    abs = path_abs(root);
+    for (i = 0; i < l->count; i++) {
+        if (l->items[i].root &&
+            (strcmp(l->items[i].root, abs) == 0 ||
+             strcmp(l->items[i].root, root) == 0)) {
+            free(abs);
+            return &l->items[i];
+        }
+    }
+    free(abs);
+    return NULL;
+}
+
+static bool state_pos_append(StatePosList *l, const char *root,
+                             const char *file, int cursor)
+{
+    char *abs;
+    if (!l || !root || !*root || !file || !*file)
+        return false;
+    if (l->count >= SI_MAX_STATE_POSITIONS)
+        return false;
+    abs = path_abs(root);
+    if (state_position_find(l, abs)) {
+        free(abs);
+        return false;
+    }
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 8;
+        l->items = xrealloc(l->items, l->cap * sizeof(*l->items));
+    }
+    l->items[l->count].root = abs;
+    l->items[l->count].file = xstrdup(file);
+    l->items[l->count].cursor = cursor > 0 ? cursor : 0;
+    l->count++;
+    return true;
+}
+
+void state_position_set(StatePosList *l, const char *root, const char *file,
+                        int cursor)
+{
+    char *abs;
+    size_t i;
+    char *filecopy;
+    if (!l || !root || !*root || !file || !*file)
+        return;
+    filecopy = xstrdup(file);
+    abs = path_abs(root);
+    for (i = 0; i < l->count; i++) {
+        if (l->items[i].root && strcmp(l->items[i].root, abs) == 0) {
+            free(l->items[i].root);
+            free(l->items[i].file);
+            memmove(&l->items[i], &l->items[i + 1],
+                    (l->count - i - 1) * sizeof(*l->items));
+            l->count--;
+            break;
+        }
+    }
+    if (l->count >= SI_MAX_STATE_POSITIONS) {
+        size_t last = SI_MAX_STATE_POSITIONS - 1;
+        free(l->items[last].root);
+        free(l->items[last].file);
+        l->count = last;
+    }
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 8;
+        l->items = xrealloc(l->items, l->cap * sizeof(*l->items));
+    }
+    memmove(&l->items[1], &l->items[0], l->count * sizeof(*l->items));
+    l->items[0].root = abs;
+    l->items[0].file = filecopy;
+    l->items[0].cursor = cursor > 0 ? cursor : 0;
+    l->count++;
+}
+
+static char *state_escape(const char *s)
+{
+    Str out;
+    str_init(&out);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '%')
+            str_puts(&out, "%25");
+        else if (c == '\t')
+            str_puts(&out, "%09");
+        else if (c == '\r')
+            str_puts(&out, "%0D");
+        else if (c == '\n')
+            str_puts(&out, "%0A");
+        else
+            str_putc(&out, (char)c);
+    }
+    if (!out.data)
+        out.data = xstrdup("");
+    return out.data;
+}
+
+static int state_hex_value(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static char *state_unescape(const char *s)
+{
+    Str out;
+    str_init(&out);
+    while (*s) {
+        int hi;
+        int lo;
+        if (s[0] == '%' && (hi = state_hex_value((unsigned char)s[1])) >= 0 &&
+            (lo = state_hex_value((unsigned char)s[2])) >= 0) {
+            str_putc(&out, (char)((hi << 4) | lo));
+            s += 3;
+        } else {
+            str_putc(&out, *s++);
+        }
+    }
+    if (!out.data)
+        out.data = xstrdup("");
+    return out.data;
+}
+
+bool state_load(char **root, char **file, int *cursor, StrList *recent,
+                StatePosList *positions)
 {
     char *path = state_path();
     FILE *f = fopen(path, "rb");
@@ -784,6 +946,23 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent)
             cur = atoi(line + 7);
             if (cur < 0)
                 cur = 0;
+        } else if (positions && strncmp(line, "pos=", 4) == 0) {
+            char *copy = xstrdup(line + 4);
+            char *tab1 = strchr(copy, '\t');
+            char *tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
+            if (tab1 && tab2) {
+                char *rtext;
+                char *ftext;
+                *tab1 = '\0';
+                *tab2 = '\0';
+                rtext = state_unescape(copy);
+                ftext = state_unescape(tab1 + 1);
+                state_pos_append(positions, rtext, ftext,
+                                 atoi(tab2 + 1));
+                free(rtext);
+                free(ftext);
+            }
+            free(copy);
         } else if (recent && strncmp(line, "recent=", 7) == 0) {
             const char *value = line + 7;
             if (*value &&
@@ -799,6 +978,14 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent)
      */
     if (recent && recent->count == 0 && r && *r)
         strlist_push(recent, r);
+    /*
+     * Older state files have no pos= lines.  Turn the legacy last-project
+     * fields into one position record so the first launch after upgrading
+     * still restores the file and cursor.
+     */
+    if (positions && r && *r && fn && *fn &&
+        !state_position_find(positions, r))
+        state_position_set(positions, r, fn, cur);
     if (r && *r) {
         if (root) {
             *root = r;
@@ -814,6 +1001,8 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent)
     }
     if (recent && recent->count > 0)
         ok = true;
+    if (positions && positions->count > 0)
+        ok = true;
     free(path);
     free(r);
     free(fn);
@@ -821,7 +1010,8 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent)
 }
 
 bool state_save(const char *root, const char *file, int cursor,
-                int scroll_line, int scroll_col, const StrList *recent)
+                int scroll_line, int scroll_col, const StrList *recent,
+                const StatePosList *positions)
 {
     char *path;
     FILE *f;
@@ -842,6 +1032,21 @@ bool state_save(const char *root, const char *file, int cursor,
         for (i = 0; i < recent->count; i++) {
             if (recent->items[i] && *recent->items[i])
                 fprintf(f, "recent=%s\n", recent->items[i]);
+        }
+    }
+    if (positions) {
+        for (i = 0; i < positions->count; i++) {
+            const StatePos *p = &positions->items[i];
+            char *er;
+            char *ef;
+            if (!p->root || !p->file)
+                continue;
+            er = state_escape(p->root);
+            ef = state_escape(p->file);
+            fprintf(f, "pos=%s\t%s\t%d\n", er, ef,
+                    p->cursor > 0 ? p->cursor : 0);
+            free(er);
+            free(ef);
         }
     }
     ok = fflush(f) == 0;

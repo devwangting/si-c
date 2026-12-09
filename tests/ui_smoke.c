@@ -91,6 +91,11 @@ int main(int argc, char **argv)
     size_t len_before;
     int fi;
     int i;
+#ifndef _WIN32
+    char ui_state_tmpl[] = "/tmp/si-ui-state-XXXXXX";
+    char *old_home = NULL;
+    char *test_home = NULL;
+#endif
 
     if (!project_load(&p, root, NULL, NULL, &err)) {
         fprintf(stderr, "project load failed: %s\n", err ? err : "?");
@@ -99,6 +104,7 @@ int main(int argc, char **argv)
     }
     memset(&a, 0, sizeof(a));
     strlist_init(&a.recent_projects);
+    state_positions_init(&a.positions);
     a.project = p;
     app_rebuild_globals(&a);
     a.active = -1;
@@ -114,6 +120,7 @@ int main(int argc, char **argv)
     app_render(&a);
     app_use_theme(&a, "win95");
     app_layout(&a);
+    app_file_filter_reset(&a);
     check(a.rows >= 20 && a.cols >= 80, "fallback terminal size");
     check(a.content_top == 3,
           "content starts below the title, menu, and pane title rows");
@@ -124,6 +131,13 @@ int main(int argc, char **argv)
     check(fi >= 0, "main.c in project");
     if (fi < 0)
         return 1;
+#ifndef _WIN32
+    old_home = getenv("HOME") ? xstrdup(getenv("HOME")) : NULL;
+    test_home = mkdtemp(ui_state_tmpl);
+    check(test_home != NULL, "ui state temp home");
+    if (test_home)
+        setenv("HOME", test_home, 1);
+#endif
     app_open_file_index(&a, fi, 1, 0, false);
     b = app_buffer(&a);
     check(b != NULL, "buffer opened");
@@ -213,18 +227,81 @@ int main(int argc, char **argv)
     app_handle_mouse_event(&a, 3, a.content_top, 0, false);
     check(a.focus == FOCUS_OUTLINE, "mouse activates outline");
 
-    /* Right-top file list: first click activates, second click opens. */
+    /* Right-top file list: row 0 is the filter, files start at row 1. */
     {
         int rx = a.lw + a.cw + 4;
-        app_handle_mouse_event(&a, rx, a.content_top + 1, 0, false);
+        app_handle_mouse_event(&a, rx, a.content_top, 0, false);
+        check(a.focus == FOCUS_PROJECT,
+              "mouse focuses the file filter row");
+        app_handle_mouse_event(&a, rx, a.content_top + 2, 0, false);
         check(a.focus == FOCUS_PROJECT, "mouse activates project files");
-        app_handle_mouse_event(&a, rx, a.content_top + 1, 0, false);
+        app_handle_mouse_event(&a, rx, a.content_top + 2, 0, false);
         check(strcmp(app_buffer(&a)->name, "util.c") == 0,
               "second click opens second file");
-        app_handle_mouse_event(&a, rx, a.content_top, 0, false);
-        app_handle_mouse_event(&a, rx, a.content_top, 0, false);
+        app_handle_mouse_event(&a, rx, a.content_top + 1, 0, false);
+        app_handle_mouse_event(&a, rx, a.content_top + 1, 0, false);
         check(strcmp(app_buffer(&a)->name, "main.c") == 0,
               "second click opens first file");
+    }
+
+    /* PROJECT FILES fuzzy filter: typing, Backspace, Esc, Enter. */
+    {
+        int mi = project_find_file_by_rel(&a.project, "main.c");
+        int ui = project_find_file_by_rel(&a.project, "util.c");
+        int hi = project_find_file_by_rel(&a.project, "util.h");
+        int rx = a.lw + a.cw + 4;
+
+        key(&a, KEY_F7, NULL);
+        check(a.focus == FOCUS_PROJECT, "filter test starts on project files");
+        key(&a, KEY_CHAR, "m");
+        key(&a, KEY_CHAR, "n");
+        check(a.file_filter_len == 2, "typing fills the file filter");
+        check(a.file_view_count == 1, "subsequence mn keeps main.c only");
+        check(a.file_view[0] == mi, "subsequence matches main.c");
+        check(a.file_sel == mi, "filter selects main.c");
+
+        key(&a, KEY_ESC, NULL);
+        check(a.file_filter_len == 0, "Esc clears the file filter first");
+        check(a.focus == FOCUS_PROJECT,
+              "first Esc stays on project files");
+        check(a.file_view_count == a.project.file_count,
+              "clearing restores every project file");
+
+        key(&a, KEY_CHAR, "U");
+        key(&a, KEY_CHAR, "C");
+        check(a.file_view_count == 1 && a.file_view[0] == ui,
+              "filter is case-insensitive and matches util.c");
+
+        key(&a, KEY_BACKSPACE, NULL);
+        check(a.file_filter_len == 1, "Backspace removes one filter char");
+        check(a.file_view_count == 2, "u matches util.c and util.h");
+        check(a.file_view[0] == ui && a.file_view[1] == hi,
+              "filtered files keep project order");
+
+        app_handle_mouse_event(&a, rx, a.content_top + 2, 0, false);
+        check(a.file_sel == hi, "mouse maps second filtered row to util.h");
+        app_handle_mouse_event(&a, rx, a.content_top + 1, 0, false);
+        check(a.file_sel == ui, "mouse maps first filtered row to util.c");
+
+        key(&a, KEY_ENTER, NULL);
+        check(app_active_file_index(&a) == ui,
+              "Enter opens the filtered selection");
+
+        key(&a, KEY_F7, NULL);
+        key(&a, KEY_ESC, NULL);
+        check(a.file_filter_len == 0, "Esc clears the restored filter");
+        key(&a, KEY_CHAR, "z");
+        key(&a, KEY_CHAR, "z");
+        key(&a, KEY_CHAR, "z");
+        check(a.file_view_count == 0, "no match produces an empty view");
+        key(&a, KEY_ENTER, NULL);
+        check(strcmp(a.status, "No matching files") == 0,
+              "Enter reports no matching files");
+        key(&a, KEY_ESC, NULL);
+        check(a.file_filter_len == 0, "Esc clears the zzz filter");
+        key(&a, KEY_ESC, NULL);
+        check(a.focus == FOCUS_EDITOR, "second Esc returns to editor");
+        app_open_file_index(&a, mi, 1, 0, false);
     }
 
     /* F2 and Ctrl+F4 focus the outline/editor. */
@@ -483,6 +560,48 @@ int main(int argc, char **argv)
         check(a.view.count > 1, "context has caller route");
         app_render(&a); /* exercise the CALL FLOW graph renderer */
     }
+    /* Type definitions preview their full declaration body. */
+    {
+        BufMatch m;
+        int keep_rows = a.force_rows;
+        int keep_cols = a.force_cols;
+        check(buf_find(b, "class Thing", 0, true, false, &m),
+              "find class Thing for type preview");
+        b->cursor = (int)m.pos + 6; /* on "Thing" */
+        app_update_info(&a);
+        check(a.info_valid && strcmp(a.info_kind, "TYPE") == 0,
+              "class Thing resolves as TYPE");
+        check(a.info_code_start == 118 && a.info_def_end == 131,
+              "type preview spans the full class definition");
+        a.force_rows = 40;
+        a.force_cols = 100;
+        app_layout(&a);
+        a.focus = FOCUS_INFO;
+        key(&a, KEY_END, NULL);
+        {
+            int visible = SI_MAX(1, a.bottom_h - 2);
+            int expected = a.info_def_end - a.info_code_start + 1 - visible;
+            if (expected < 0)
+                expected = 0;
+            check(a.info_scroll == expected,
+                  "type preview scrolls across the full definition");
+        }
+        a.focus = FOCUS_EDITOR;
+        a.force_rows = keep_rows;
+        a.force_cols = keep_cols;
+        app_layout(&a);
+    }
+    {
+        BufMatch m;
+        check(buf_find(b, "CompletionAnon", 0, true, false, &m),
+              "find anonymous typedef for preview");
+        b->cursor = (int)m.pos + 3;
+        app_update_info(&a);
+        check(a.info_valid && strcmp(a.info_kind, "TYPE") == 0,
+              "anonymous typedef resolves as TYPE");
+        check(a.info_code_start == 53 && a.info_def_end == 55,
+              "typedef preview starts at the typedef line");
+    }
     {
         BufMatch m2;
         check(buf_find(b, "add(", 0, true, false, &m2),
@@ -633,6 +752,52 @@ int main(int argc, char **argv)
         check(line >= 0, "find line valid");
     }
 
+    /* Wheel scrolling in the editor snaps the cursor to the target line's
+     * start and suppresses the live symbol/CALL FLOW refresh. */
+    {
+        Buffer *wb = app_buffer(&a);
+        BufMatch wm;
+        int old_cursor = wb->cursor;
+        int old_goal = wb->goal_col;
+        int old_scroll_col = wb->scroll_col;
+        int old_info_line = a.info_line;
+        int start_line;
+        int target_line;
+        int mx;
+        int my;
+
+        check(buf_find(wb, "printf", 0, true, false, &wm),
+              "find token for wheel scroll");
+        wb->cursor = (int)wm.pos + 2; /* inside the identifier */
+        wb->goal_col = buf_visual_col(wb, (size_t)wb->cursor);
+        wb->scroll_col = 3;
+        mx = a.lw + 1 + a.gutter_w + 3;
+        my = a.content_top +
+             buf_line_of_offset(wb, (size_t)wb->cursor) - wb->scroll_line;
+        start_line = buf_line_of_offset(wb, (size_t)wm.pos);
+        target_line = start_line + 3;
+        if (target_line >= (int)buf_line_count(wb))
+            target_line = (int)buf_line_count(wb) - 1;
+        app_handle_mouse_event(&a, mx, my, 65, false); /* wheel down */
+        check(buf_line_of_offset(wb, (size_t)wb->cursor) == target_line,
+              "wheel scroll moves three lines");
+        check(wb->cursor == (int)buf_line_start(wb, target_line),
+              "wheel scroll returns cursor to line start");
+        check(wb->goal_col == 0, "wheel scroll resets goal column");
+        check(wb->scroll_col == 0, "wheel scroll shows the line start");
+        check(a.suppress_live_info,
+              "wheel scroll suppresses live symbol refresh");
+        a.info_line = -7;
+        a.info_word[0] = '\0';
+        app_update_info(&a);
+        check(a.info_line == -7, "wheel scroll skips symbol info refresh");
+        a.info_line = old_info_line;
+        a.suppress_live_info = false;
+        wb->cursor = old_cursor;
+        wb->goal_col = old_goal;
+        wb->scroll_col = old_scroll_col;
+    }
+
     type_text(&a, "// smoke");
     key(&a, KEY_ENTER, NULL);
     check(buf_is_dirty(app_buffer(&a)), "edit marks dirty");
@@ -658,8 +823,8 @@ int main(int argc, char **argv)
               "find duplicate usage definition");
         mb->cursor = (int)m.pos + 11;
         app_show_context(&a);
-        check(!a.chooser_active,
-              "current file definition wins without chooser");
+        check(!a.defs_active,
+              "current file definition wins without candidate list");
         chosen = a.context_sym;
         chosen_file = a.project.syms[chosen].file_index;
         chosen_line = a.project.syms[chosen].line;
@@ -700,7 +865,7 @@ int main(int argc, char **argv)
         BufMatch um;
         memset(&um, 0, sizeof(um));
         check(file_write_atomic(tmp, src, strlen(src), &werr),
-              "write chooser fixture");
+              "write definition-list fixture");
         free(werr);
         app_open_path(&a, "choice_tmp.c", 1, false);
         b = app_buffer(&a);
@@ -708,66 +873,187 @@ int main(int argc, char **argv)
               "find cross-file usage");
         b->cursor = (int)um.pos;
         check(app_active_file_index(&a) < 0,
-              "external chooser file has no project index");
+              "external candidate file has no project index");
+        app_update_info(&a);
+        check(a.defs_active && a.defs_count >= 2,
+              "multiple other-file definitions open candidate list");
         app_show_context(&a);
-        check(a.chooser_active && a.chooser_count >= 2,
-              "multiple other-file definitions open chooser");
-        key(&a, KEY_DOWN, NULL);
-        key(&a, KEY_ENTER, NULL);
-        check(!a.chooser_active &&
-                  a.context_sym >= 0 &&
-                  a.info_def_file >= 0,
-              "chooser selects both info and call flow");
-        remove(tmp);
-    }
-    {
-        /*
-         * Mouse wheel over the editor is passive scrolling.  Landing on a
-         * name that has several definitions must not open the auto
-         * definition chooser, otherwise the wheel can no longer scroll.
-         */
-        const char *tmp = "tests/fixtures/demo/wheel_tmp.c";
-        const char *src = "/* wheel scroll probe */\n"
-                          "int wheel_probe(void)\n"
-                          "{\n"
-                          "usage(1);\n"
-                          "return 0;\n"
-                          "}\n";
-        char *werr = NULL;
-        Buffer *wb;
-        int cx;
-        int cy;
-        check(file_write_atomic(tmp, src, strlen(src), &werr),
-              "write wheel fixture");
-        free(werr);
-        app_open_path(&a, "wheel_tmp.c", 1, false);
-        wb = app_buffer(&a);
-        check(wb && strcmp(wb->name, "wheel_tmp.c") == 0,
-              "wheel fixture opened");
-        if (wb) {
-            wb->cursor = 0;
-            wb->goal_col = 0;
-            wb->scroll_line = 0;
-            app_layout(&a);
-            cx = a.lw + 2;
-            cy = a.content_top + 1;
-            app_handle_mouse_event(&a, cx, cy, 65, false);
-            check(!a.chooser_active,
-                  "wheel does not open definition chooser");
-            check(strcmp(a.info_word, "usage") == 0,
-                  "wheel updates symbol info under cursor");
-            app_sync_callflow(&a);
-            check(!a.chooser_active,
-                  "wheel context sync does not open chooser");
-            app_handle_mouse_event(&a, cx, cy, 65, false);
-            check(!a.chooser_active && a.focus == FOCUS_EDITOR,
-                  "wheel keeps scrolling past duplicate symbol");
+        check(a.info_def_file >= 0 &&
+                  a.context_sym == a.defs_items[a.defs_sel],
+              "first definition candidate previews info and call flow");
+        {
+            int expect = a.bottom_h / 2;
+            if (expect < 1)
+                expect = 1;
+            if ((size_t)expect > a.defs_count)
+                expect = (int)a.defs_count;
+            check(app_defs_list_rows(&a) == expect,
+                  "definition list uses half of the CODE pane");
         }
-        if (a.chooser_active)
+        {
+            int keep_rows = a.force_rows;
+            int keep_cols = a.force_cols;
+            int keep_sel = a.defs_sel;
+            int keep_scroll = a.defs_scroll;
+            int hidden_sel = (int)a.defs_count - 1;
+            int rows;
+            int max_scroll;
+            a.defs_sel = hidden_sel;
+            a.defs_scroll = 100000;
+            a.force_rows = 40;
+            a.force_cols = 120;
+            app_layout(&a);
+            rows = app_defs_list_rows(&a);
+            max_scroll = (int)a.defs_count - rows;
+            if (max_scroll < 0)
+                max_scroll = 0;
+            check(max_scroll == 0 && a.defs_scroll == 0,
+                  "layout clamps definition list scroll to zero");
+            a.defs_sel = hidden_sel;
+            a.defs_scroll = 0;
+            a.force_rows = 10;
+            a.force_cols = 50;
+            app_layout(&a);
+            check(a.bottom_h == 0,
+                  "definition list is hidden in a small terminal");
+            check(a.defs_scroll == 0 && a.defs_sel == hidden_sel,
+                  "hidden definition list keeps its scroll position");
+            a.focus = FOCUS_INFO;
+            a.defs_sel = 0;
+            key(&a, KEY_UP, NULL);
+            check(a.defs_sel == 0,
+                  "hidden definition list clamps negative selection");
+            a.defs_sel = hidden_sel;
+            key(&a, KEY_DOWN, NULL);
+            check(a.defs_sel == hidden_sel,
+                  "hidden definition list clamps overflowing selection");
+            a.defs_sel = keep_sel;
+            a.defs_scroll = keep_scroll;
+            a.force_rows = keep_rows;
+            a.force_cols = keep_cols;
+            app_layout(&a);
+        }
+        {
+            int before_len = (int)b->len;
+            int before_line = buf_line_of_offset(b, (size_t)b->cursor);
+            a.focus = FOCUS_EDITOR;
+            key(&a, KEY_TAB, NULL);
+            check(a.focus == FOCUS_INFO,
+                  "tab focuses definition candidate list");
+            check((int)b->len == before_len,
+                  "tab does not insert text when candidate list is active");
+            key(&a, KEY_DOWN, NULL);
+            check(a.defs_sel == 1,
+                  "down moves definition candidate selection");
+            check(a.pending_info_sym == a.defs_items[1],
+                  "candidate selection updates pending info");
+            check(a.context_sym == a.defs_items[1],
+                  "candidate selection updates call flow");
+            key(&a, KEY_ENTER, NULL);
+            check(buf_line_of_offset(b, (size_t)b->cursor) == before_line,
+                  "enter only previews the selected definition");
+            {
+                int keep_rows = a.force_rows;
+                int keep_cols = a.force_cols;
+                int mx;
+                int my;
+                a.force_rows = 40;
+                a.force_cols = 120;
+                app_layout(&a);
+                app_render(&a);
+                key(&a, KEY_HOME, NULL);
+                check(a.defs_sel == 0, "home selects first definition");
+                check(a.defs_count >= 2 && app_defs_list_rows(&a) >= 2,
+                      "mouse test has at least two visible candidate rows");
+                mx = a.lw + 3;
+                my = a.content_top + a.top_h + 2;
+                a.focus = FOCUS_EDITOR;
+                app_handle_mouse_event(&a, mx, my, 0, false);
+                check(a.focus == FOCUS_INFO,
+                      "mouse click focuses definition candidate list");
+                check(a.defs_sel == 1,
+                      "mouse click selects second definition candidate");
+                check(a.pending_info_sym == a.defs_items[1],
+                      "mouse click refreshes candidate preview");
+                check(a.context_sym == a.defs_items[1],
+                      "mouse click refreshes candidate call flow");
+                app_handle_mouse_event(&a, mx, my, 64, false);
+                check(a.defs_sel == 0,
+                      "wheel moves definition candidate selection");
+                check(a.pending_info_sym == a.defs_items[0],
+                      "wheel refreshes candidate preview");
+                check(a.context_sym == a.defs_items[0],
+                      "wheel refreshes candidate call flow");
+                {
+                    int keep_sel = a.defs_sel;
+                    a.compile_active = true;
+                    a.compile_running = false;
+                    a.compile_ok = true;
+                    a.compile_exit = 0;
+                    a.compile_follow = false;
+                    a.compile_log.len = 0;
+                    app_layout(&a);
+                    app_render(&a);
+                    key(&a, KEY_ESC, NULL);
+                    check(!a.compile_active,
+                          "esc closes compile window before candidate list");
+                    check(a.defs_active && a.defs_sel == keep_sel,
+                          "compile key does not move candidate selection");
+                }
+                a.force_rows = keep_rows;
+                a.force_cols = keep_cols;
+                app_layout(&a);
+            }
+            {
+                int keep_rows = a.force_rows;
+                int keep_cols = a.force_cols;
+                a.force_rows = 40;
+                a.force_cols = 65;
+                app_layout(&a);
+                app_show_context(&a);
+                check(a.rw == 0 && a.bottom_h > 0,
+                      "narrow layout hides only the context pane");
+                check(a.defs_active && app_defs_list_rows(&a) >= 1,
+                      "definition candidates survive a narrow terminal");
+                a.force_rows = keep_rows;
+                a.force_cols = keep_cols;
+                app_layout(&a);
+            }
             key(&a, KEY_ESC, NULL);
+            check(!a.defs_active && a.focus == FOCUS_EDITOR,
+                  "esc closes definition candidate list");
+            app_update_info(&a);
+            check(!a.defs_active,
+                  "refresh after esc keeps candidate list closed");
+            a.info_line = -1;
+            a.info_word[0] = '\0';
+            app_update_info(&a);
+            check(a.defs_active && strcmp(a.defs_word, "usage") == 0,
+                  "definition list reopens for stale candidate test");
+            a.focus = FOCUS_INFO;
+            {
+                BufMatch other;
+                memset(&other, 0, sizeof(other));
+                check(buf_find(b, "choice_tmp", 0, true, false, &other),
+                      "find replacement word for stale candidates");
+                /* Move the cursor directly so the main-loop live info
+                 * refresh is skipped; only the key path is simulated. */
+                b->cursor = (int)other.pos;
+                check(a.defs_active &&
+                          strcmp(a.defs_word, "usage") == 0,
+                      "stale candidate list keeps the old word");
+                key(&a, KEY_DOWN, NULL);
+                check(!a.defs_active ||
+                          strcmp(a.defs_word, "choice_tmp") == 0,
+                      "stale candidate list is dropped on selection");
+                check(strcmp(a.info_word, "choice_tmp") == 0,
+                      "stale candidate selection refreshes preview");
+                check(a.context_sym < 0 ||
+                          strcmp(a.live_context_word, "choice_tmp") == 0,
+                      "stale candidate selection refreshes call flow");
+            }
+        }
         remove(tmp);
-        app_open_path(&a, "main.c", 1, false);
-        b = app_buffer(&a);
     }
 
     /* Completion: identifier candidates, accept, Esc, literals. */
@@ -1096,15 +1382,12 @@ int main(int argc, char **argv)
             type_text(&a, "Point");
             check(!a.comp_active, "full Point hides list");
             check(a.comp_suppress, "Point suppression armed");
-            check(!a.chooser_active, "auto chooser defers to completion");
+            check(!a.defs_active,
+                  "auto definition list defers to completion");
             key(&a, KEY_F12, NULL);
-            check(a.chooser_active ||
-                  (a.focus == FOCUS_CONTEXT && a.view.count >= 2),
+            check(a.focus == FOCUS_CONTEXT && a.view.count >= 2,
                   "F12 still resolves definitions");
-            if (a.chooser_active)
-                key(&a, KEY_ESC, NULL);
-            else
-                key(&a, KEY_CTRL_F4, NULL);
+            key(&a, KEY_CTRL_F4, NULL);
             check(!a.comp_active, "F12 does not leave completion open");
 
             move_after_anchor(&a, "util_global++; return add(p.x, p.y);");
@@ -1112,7 +1395,7 @@ int main(int argc, char **argv)
             check(a.comp_active, "Poin completion active");
             key(&a, KEY_TAB, NULL);
             check(!a.comp_active, "tab accepts Poin");
-            check(!a.chooser_active, "accepted duplicate stays non-modal");
+            check(!a.defs_active, "accepted duplicate stays non-modal");
 
             move_after_anchor(&a, anchor);
             type_text(&a, "re");
@@ -1576,6 +1859,35 @@ int main(int argc, char **argv)
         free(rerr);
     }
 
+    /* Per-project position restore. */
+    {
+        const char *saved_path = a.project.files[fi].path;
+        char *missing = path_join(a.project.root, "missing_saved_file.c");
+        int other = project_find_file_by_rel(&a.project, "util.h");
+
+        state_position_set(&a.positions, a.project.root, saved_path, 3);
+        if (other >= 0)
+            app_open_file_index(&a, other, 1, 0, false);
+        else
+            app_open_file_index(&a, fi, 1, 0, false);
+        check(app_restore_project_position(&a, a.project.root),
+              "project position restores saved file");
+        check(app_buffer(&a) && app_buffer(&a)->path &&
+                  strcmp(app_buffer(&a)->path, saved_path) == 0,
+              "project position switches to saved file");
+        check(app_buffer(&a) && app_buffer(&a)->cursor == 3,
+              "project position restores cursor");
+        check(app_active_file_index(&a) == fi,
+              "project position restores file index");
+        state_position_set(&a.positions, a.project.root, missing, 3);
+        check(!app_restore_project_position(&a, a.project.root),
+              "missing saved file is ignored");
+        check(app_active_file_index(&a) == fi,
+              "missing saved file keeps current buffer");
+        state_position_set(&a.positions, a.project.root, saved_path, 3);
+        free(missing);
+    }
+
     /* New-project flow and format-all. */
     {
         const char *project_dir = "tests/fixtures/demo/newproj_tmp";
@@ -1844,12 +2156,7 @@ int main(int argc, char **argv)
     app_view_clear(&a.outline);
     free(a.outline.items);
     buf_free(a.info_buffer);
-    {
-        size_t ci;
-        for (ci = 0; ci < a.chooser_count; ci++)
-            free(a.chooser_items[ci].code);
-        free(a.chooser_items);
-    }
+    free(a.defs_items);
     {
         size_t di;
         for (di = 0; di < a.dir_count; di++)
@@ -1859,6 +2166,7 @@ int main(int argc, char **argv)
     for (i = 0; i < a.nbuf; i++)
         buf_free(a.bufs[i]);
     free(a.bufs);
+    free(a.file_view);
     for (i = 0; i < (int)a.nback; i++)
         free(a.back[i].path);
     for (i = 0; i < (int)a.nfwd; i++)
@@ -1867,6 +2175,7 @@ int main(int argc, char **argv)
     free(a.fwd);
     free(a.home.path);
     str_free(&a.compile_log);
+    state_positions_free(&a.positions);
     strlist_free(&a.recent_projects);
     strlist_free(&a.globals);
     strlist_free(&a.types);
@@ -1878,5 +2187,18 @@ int main(int argc, char **argv)
     free(a.locals);
     free(a.clipboard);
     project_free(&a.project);
+#ifndef _WIN32
+    if (test_home) {
+        char *state_file = state_path();
+        remove(state_file);
+        free(state_file);
+        rmdir(test_home);
+    }
+    if (old_home)
+        setenv("HOME", old_home, 1);
+    else
+        unsetenv("HOME");
+    free(old_home);
+#endif
     return failures ? 1 : 0;
 }
