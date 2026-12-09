@@ -382,6 +382,10 @@ bottom-right shows:
   `Esc` closes it;
 - pressing `Ctrl+R` directly also refreshes the context of the current symbol.
 
+The symbol lookup is debounced while the cursor is moving: SYMBOL INFO and CALL FLOW
+refresh about 0.5 seconds after the cursor stops, so holding an arrow key or scrolling
+through code does not run a lookup for every keystroke.
+
 When the relation tables have not been built, CALL FLOW shows `RELATION INDEX NOT BUILT`
 and `Press Alt/Option+R to build call/variable tables`; it does not rebuild silently.
 

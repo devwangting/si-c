@@ -822,12 +822,22 @@ int main(int argc, char **argv)
         check(buf_find(mb, "static int usage", 0, true, false, &m),
               "find duplicate usage definition");
         mb->cursor = (int)m.pos + 11;
+        app_update_info(&a);
+        check(a.defs_active && a.defs_count >= 2,
+              "moving onto duplicate definitions opens candidate list");
         app_show_context(&a);
-        check(!a.defs_active,
-              "current file definition wins without candidate list");
+        check(a.defs_active && a.defs_count >= 2,
+              "all definitions open candidate list");
+        check(strstr(a.project.files[a.project.syms[a.defs_items[0]]
+                                         .file_index].rel, "main.c") != NULL &&
+                  strstr(a.project.files[a.project.syms[a.defs_items[1]]
+                                         .file_index].rel, "util.c") != NULL,
+              "candidate list starts with current-file definition");
         chosen = a.context_sym;
         chosen_file = a.project.syms[chosen].file_index;
         chosen_line = a.project.syms[chosen].line;
+        check(chosen == a.defs_items[0],
+              "call flow root is current-file definition");
         check(a.view.count > 1 && a.view.items[0].line == chosen_line,
               "call flow root is current-file definition");
         a.focus = FOCUS_CONTEXT;

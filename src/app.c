@@ -31,6 +31,45 @@ static void app_request_quit(App *a);
 static void app_compile_begin(App *a);
 static void app_compile_handle_key(App *a, KeyEvent *ev);
 
+/*
+ * Moving the cursor through a large file should stay responsive, so the
+ * INFO pane and CALL FLOW lookup are debounced until the cursor has been
+ * still for a short moment instead of firing on every key press.
+ */
+#define APP_LIVE_INFO_DELAY_MS 500
+
+static void app_live_info_schedule(App *a)
+{
+    a->live_info_pending = true;
+    a->live_info_due = term_now_ms() + APP_LIVE_INFO_DELAY_MS;
+}
+
+static void app_live_info_run(App *a)
+{
+    a->live_info_pending = false;
+    if (a->focus != FOCUS_EDITOR)
+        return;
+    app_update_info(a);
+    app_sync_callflow(a);
+}
+
+/* -1 = wait indefinitely, 0 = due now, >0 = remaining debounce time. */
+static int app_live_info_wait_ms(const App *a)
+{
+    long now;
+    long left;
+
+    if (!a->live_info_pending)
+        return -1;
+    now = term_now_ms();
+    if (now >= a->live_info_due)
+        return 0;
+    left = a->live_info_due - now;
+    if (left > APP_LIVE_INFO_DELAY_MS)
+        left = APP_LIVE_INFO_DELAY_MS;
+    return (int)left;
+}
+
 typedef struct {
     const char *root;
 } ProgressCtx;
@@ -3841,10 +3880,12 @@ static bool symbol_is_definition(const Symbol *s)
 }
 
 /*
- * Resolve a name in strict priority order:
+ * Resolve a name in priority order:
  *   current file definitions -> other-file definitions -> declarations.
- * If the chosen priority level has multiple candidates, return -1 and
- * fill `choice`; the caller opens the definition candidate list.
+ * If the project has more than one definition, return -1 and fill
+ * `choice` (current file first) so the caller can list every location
+ * before showing a preview. With zero or one definition, keep the
+ * existing fallback: a current-file declaration still wins.
  */
 static int app_pick_symbol(App *a, const char *word, bool member_access,
                            IntList *choice)
@@ -3906,11 +3947,13 @@ static int app_pick_symbol(App *a, const char *word, bool member_access,
         other_member.count = other_member.cap = 0;
     }
 
-    if (same.count == 1) {
-        result = same.items[0];
-    } else if (same.count > 1) {
+    if (same.count + other.count > 1) {
         for (i = 0; i < same.count; i++)
             intlist_push(choice, same.items[i]);
+        for (i = 0; i < other.count; i++)
+            intlist_push(choice, other.items[i]);
+    } else if (same.count == 1) {
+        result = same.items[0];
     } else if (fallback_same.count == 1) {
         /* Current file has only a declaration (extern/prototype): still
          * prefer it over definitions that live in other files. */
@@ -8242,8 +8285,7 @@ static void app_handle_mouse(App *a, KeyEvent *ev)
             a->focus = FOCUS_EDITOR;
             app_ensure_visible(a);
             sync_outline_to_cursor(a);
-            app_update_info(a);
-            app_show_context(a);
+            app_live_info_schedule(a);
         } else if (row > a->top_h) {
             long now = (long)time(NULL);
             bool dbl = a->focus == FOCUS_INFO &&
@@ -9026,6 +9068,12 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
         app_project_picker_open(&a);
     }
 
+    if (a.focus == FOCUS_EDITOR) {
+        /* Fill INFO/CALL FLOW once on startup without waiting for a key. */
+        a.live_info_pending = true;
+        a.live_info_due = 0;
+    }
+
     while (!a.quit) {
         KeyEvent ev;
         int rc;
@@ -9034,8 +9082,8 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
         file_selection_fix(&a);
         symbol_selection_fix(&a);
         outline_selection_fix(&a);
-        if (a.focus == FOCUS_EDITOR)
-            app_sync_callflow(&a);
+        if (a.live_info_pending && app_live_info_wait_ms(&a) == 0)
+            app_live_info_run(&a);
         app_render(&a);
 
         /*
@@ -9101,7 +9149,7 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
             continue;
         }
 
-        rc = term_read_key(&ev);
+        rc = term_read_key_timeout(&ev, app_live_info_wait_ms(&a));
         if (rc < 0)
             break;
         if (rc == 0)
@@ -9109,8 +9157,9 @@ int ui_run(const char *root, const char *initial_file, const char *theme,
         app_handle_key(&a, &ev);
         if (a.focus == FOCUS_EDITOR) {
             sync_outline_to_cursor(&a);
-            app_update_info(&a);
-            app_sync_callflow(&a);
+            app_live_info_schedule(&a);
+        } else {
+            a.live_info_pending = false;
         }
     }
 

@@ -173,6 +173,8 @@ typedef struct {
     int live_context_line;
     char live_context_word[128];
     bool suppress_live_info; /* wheel scroll keeps info/CALL FLOW idle */
+    bool live_info_pending;  /* debounced symbol lookup while moving */
+    long live_info_due;      /* monotonic ms when the lookup may run */
     int pending_info_sym;
     char pending_info_word[128];
     long info_click_time;

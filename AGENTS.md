@@ -25,13 +25,13 @@
 - Makefile 的 `%.o: %.c` 不跟踪头文件依赖：改过 `.h` 后执行 `make clean && make -j`，否则可能链接旧对象。
 - 新增 `.c` 时必须同时加入 Makefile 的 `SRC`，以及测试所需的 `CORE` / `UI_CORE`，否则主程序或测试会漏符号。
 - 编译选项是 `-std=c11 -Wall -Wextra -Wpedantic`；当前 GCC 下已有少量 `-Wformat-truncation` 警告（`util.c` / `render.c` / `app.c`），目标是不要新增警告。
-- Linux 当前实测：test_core 388、test_keys 32、ui_smoke 477。`test_keys` 的 macOS Option 用例在 `#if defined(__APPLE__)` 内，数量会与本机不同。`ui_smoke` 会真实调用 C 编译器：一次编译 `tests/fixtures/demo`（该 fixture 故意混用 C/C++ 语法，预期失败），一次在临时目录编译最小程序（预期成功），并清理 `build/`。
+- Linux 当前实测：test_core 388、test_keys 32、ui_smoke 480。`test_keys` 的 macOS Option 用例在 `#if defined(__APPLE__)` 内，数量会与本机不同。`ui_smoke` 会真实调用 C 编译器：一次编译 `tests/fixtures/demo`（该 fixture 故意混用 C/C++ 语法，预期失败），一次在临时目录编译最小程序（预期成功），并清理 `build/`。
 
 ## 运行时主流程
 
 1. `src/main.c:main()` 解析参数；无路径且交互模式时不解析项目，交给 `ui_run()` 显示最近项目列表；显式路径才解析为项目根；批量模式无路径仍使用 `.`。
 2. `ui_run()`（`src/app.c`）：`term_init()` → `state_load()` 读取 `recent=` 历史和 `pos=` 位置 → 有显式根目录才 `project_load_cached()` 并打开初始文件（显式文件优先；显式文件与记忆文件一致时恢复光标，不同文件从第 1 行打开；无显式文件时按 `pos=` 恢复上次文件与光标；再否则 `main.c` / 第一个文件）；否则空工作区 + `app_project_picker_open()`。
-3. 主循环：`app_layout()` → 选择项修正 → 编辑器焦点时 `app_sync_callflow()` → `app_render()`（含补全浮层/编译窗口）→ `relations_pending` 时构建并保存关系表 → `term_read_key()` → `app_handle_key()`；编辑器按键后再刷新 outline/info/callflow。编辑字符/退格/删除后由 `app_completion_update()` 重新收集候选。
+3. 主循环：`app_layout()` → 选择项修正 → 编辑器焦点且 0.5 秒防抖到期时 `app_update_info()` / `app_sync_callflow()` → `app_render()`（含补全浮层/编译窗口）→ `relations_pending` 时构建并保存关系表 → `term_read_key_timeout()` → `app_handle_key()`；编辑器按键后先刷新 outline，并重新调度 info/callflow 防抖。移动光标时不会每次按键都查询符号。编辑字符/退格/删除后由 `app_completion_update()` 重新收集候选。
 4. `Ctrl+F5`/Compile 菜单调用 `app_compile_begin()`：它会阻塞主循环，内部启动子进程、每 30ms 轮询输出并重绘，Esc/Ctrl+C 取消；结束后编译窗口保持打开，等待 Enter/Esc 关闭。
 5. 退出时保存 `.si-index`（关系表就绪时）和 `~/.si-c-state`（含 `recent=` 历史和 `pos=` 位置），再 `term_shutdown()`，最后释放补全/编译运行时数据（含 `compile_log`）。
 

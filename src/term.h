@@ -79,7 +79,10 @@ bool term_init(char **err);
 void term_shutdown(void);
 void term_get_size(int *rows, int *cols);
 int term_read_key(KeyEvent *ev);
+int term_read_key_timeout(KeyEvent *ev, int timeout_ms);
+                              /* 0 = timeout/resize, <0 = EOF */
 int term_poll_key(KeyEvent *ev); /* 0 = no pending input */
+long term_now_ms(void);       /* monotonic milliseconds */
 void term_write(const char *data, size_t len);
 void term_mouse_hover(bool on);
 

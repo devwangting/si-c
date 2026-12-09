@@ -14,6 +14,7 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -605,6 +606,25 @@ int term_read_key(KeyEvent *ev)
     }
 }
 
+long term_now_ms(void)
+{
+    return (long)GetTickCount();
+}
+
+int term_read_key_timeout(KeyEvent *ev, int timeout_ms)
+{
+    int waited;
+
+    if (timeout_ms < 0)
+        return term_read_key(ev);
+    for (waited = 0; waited < timeout_ms; waited++) {
+        if (_kbhit())
+            return term_read_key(ev);
+        Sleep(1);
+    }
+    return 0;
+}
+
 #else
 
 static struct termios g_orig;
@@ -852,6 +872,47 @@ int term_read_key(KeyEvent *ev)
         ev->len = 1;
         return 1;
     }
+}
+
+long term_now_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return (long)time(NULL) * 1000;
+    return (long)ts.tv_sec * 1000 + (long)(ts.tv_nsec / 1000000);
+}
+
+int term_read_key_timeout(KeyEvent *ev, int timeout_ms)
+{
+    fd_set fds;
+    struct timeval tv;
+    int rc;
+
+    if (timeout_ms < 0)
+        return term_read_key(ev);
+    for (;;) {
+        if (g_resized) {
+            g_resized = 0;
+            return 0;
+        }
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        rc = select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv);
+        if (rc < 0 && errno == EINTR) {
+            if (g_resized) {
+                g_resized = 0;
+                return 0;
+            }
+            continue;
+        }
+        break;
+    }
+    if (rc <= 0)
+        return 0;
+    return term_read_key(ev);
 }
 
 #endif
