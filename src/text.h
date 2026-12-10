@@ -15,6 +15,44 @@ typedef struct {
     uint64_t after_state;
 } UndoRec;
 
+/*
+ * A foldable block is identified by the line that owns its gutter marker
+ * (the statement/declaration header) and the line of its closing brace.
+ * Lines strictly between the two are hidden while folded is true.
+ */
+typedef struct {
+    int start_line;    /* 0-based header line */
+    int end_line;      /* 0-based last line in the block */
+    int hide_end_line; /* 0-based last hidden line; may stop before end_line */
+    int chain_start_line; /* 0-based if/else chain start, -1 if none */
+    int chain_end_line;   /* 0-based if/else chain end, -1 if none */
+    int guide_col;        /* visual indent column of the header line */
+    int guide_top_line;   /* first indented body line, -1 if none */
+    int guide_bottom_line;/* last indented body line, -1 if none */
+    int chain_guide_col;  /* column for the complete if/else chain */
+    int chain_top_line;   /* first line of the complete if chain */
+    int chain_bottom_line;/* last line of the complete if chain */
+    bool folded;
+} FoldRange;
+
+/* Merged, sorted runs of hidden physical lines. */
+typedef struct {
+    int start; /* first hidden 0-based line */
+    int end;   /* last hidden 0-based line, inclusive */
+} FoldHide;
+
+/* One code-area indentation guide for a visible line. */
+typedef enum {
+    FOLD_GUIDE_VERTICAL = 0,
+    FOLD_GUIDE_TOP,
+    FOLD_GUIDE_BOTTOM
+} FoldGuideKind;
+
+typedef struct {
+    int col;           /* visual indentation column */
+    FoldGuideKind kind; /* vertical, top corner, or bottom corner */
+} FoldGuide;
+
 typedef struct Buffer {
     char *path;
     char *name;
@@ -33,6 +71,14 @@ typedef struct Buffer {
     int scroll_col;
 
     SyntaxCache syn;
+
+    FoldRange *folds;
+    size_t nfolds;
+    size_t cfolds;
+    FoldHide *fold_hides;
+    size_t nfold_hides;
+    size_t cfold_hides;
+    bool folds_valid;
 
     UndoRec *undo;
     size_t nundo;
@@ -81,7 +127,7 @@ size_t buf_offset_at_visual(Buffer *b, int line, int col);
 size_t buf_leading_indent(Buffer *b, int line);
 
 bool buf_find(Buffer *b, const char *needle, size_t start, bool forward,
-              bool wrap, BufMatch *out);
+bool wrap, BufMatch *out);
 bool buf_word_at(Buffer *b, size_t pos, size_t *start, size_t *len);
 
 #endif /* SI_TEXT_H */

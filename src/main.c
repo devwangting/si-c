@@ -32,8 +32,8 @@ static void usage(FILE *out)
             "Interactive keys:\n"
             "  F1 help        F2 outline     Ctrl+F3 flow   Ctrl+F4 editor\n"
             "  F3 find next   F4 find prev    F5 reindex     F6 format\n"
-            "  F7 files       F12 definition  Shift+F12 refs Ctrl+P symbols\n"
-            "  Ctrl+G line    Ctrl+F find\n"
+            "  F7 files       Ctrl+Alt+F filter  F12 definition  Shift+F12 refs\n"
+            "  Ctrl+P symbols Ctrl+G line        Ctrl+F find\n"
             "  Ctrl+O open project            Ctrl+N new project\n"
             "  Ctrl+S save    Ctrl+Q quit     Ctrl+Z/Y undo/redo\n\n"
             "With no PATH, si starts with an empty workspace and shows\n"
@@ -43,6 +43,9 @@ static void usage(FILE *out)
             SI_VERSION);
 }
 
+#if  0
+
+#endif
 static int parse_args(int argc, char **argv, RunMode *mode, const char **path,
                       const char **pattern, const char **theme)
 {

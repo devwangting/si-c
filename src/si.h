@@ -1,10 +1,10 @@
 /*
- * si.h -- shared definitions for si-c, a small Source Insight style editor.
- *
- * The program deliberately depends only on C11 + POSIX (and the Win32
- * console API when built on Windows for development).  No ncurses, no
- * SQLite, no third party libraries.
- */
+* si.h -- shared definitions for si-c, a small Source Insight style editor.
+*
+* The program deliberately depends only on C11 + POSIX (and the Win32
+* console API when built on Windows for development).  No ncurses, no
+* SQLite, no third party libraries.
+*/
 #ifndef SI_H
 #define SI_H
 
@@ -102,9 +102,9 @@ void path_to_slashes(char *s);
 void path_shorten(const char *path, int width, char *out, size_t out_size);
 
 bool file_read_all(const char *path, size_t max_size,
-                   char **out, size_t *out_len, char **err);
+char **out, size_t *out_len, char **err);
 bool file_write_atomic(const char *path, const char *data, size_t len,
-                       char **err);
+char **err);
 bool path_stat_info(const char *path, long long *size, long long *mtime);
 
 /* Last project/editor position and recent project history. */
@@ -126,13 +126,13 @@ void state_positions_init(StatePosList *l);
 void state_positions_free(StatePosList *l);
 const StatePos *state_position_find(const StatePosList *l, const char *root);
 void state_position_set(StatePosList *l, const char *root, const char *file,
-                        int cursor);
+int cursor);
 
 bool state_load(char **root, char **file, int *cursor, StrList *recent,
-                StatePosList *positions);
+StatePosList *positions);
 bool state_save(const char *root, const char *file, int cursor,
-                int scroll_line, int scroll_col, const StrList *recent,
-                const StatePosList *positions);
+int scroll_line, int scroll_col, const StrList *recent,
+const StatePosList *positions);
 
 /* ------------------------------------------------------------------ */
 /* Directory iteration                                                 */

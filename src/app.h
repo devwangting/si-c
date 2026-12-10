@@ -60,7 +60,7 @@ typedef struct {
     int title_fg;
     int title_inactive_bg;
     int title_inactive_fg;
-    int syn[11];
+    int syn[HL_INACTIVE + 1];
 } Theme;
 
 typedef enum {
@@ -347,6 +347,12 @@ typedef struct {
     int ed_h;
     int ed_w;
     int gutter_w;
+    bool fold_guide_active;
+    int fold_guide_start;
+    int fold_guide_end;
+    bool fold_chain_active;
+    int fold_chain_start;
+    int fold_chain_end;
     int cursor_y;
     int cursor_x;
     bool show_cursor;
@@ -406,7 +412,7 @@ void app_use_theme(App *a, const char *name);
 void app_handle_key_event(App *a, int code, const char *text);
 void app_handle_mouse_event(App *a, int x, int y, int button, bool release);
 bool app_prompt_button_rect(App *a, int index, int *x, int *y, int *w,
-                            int *h);
+int *h);
 const char *app_prompt_button_label(App *a, int index);
 
 void app_completion_close(App *a);
@@ -418,7 +424,7 @@ void app_completion_fix(App *a);
 bool app_completion_handle_key(App *a, KeyEvent *ev);
 bool app_completion_handle_mouse(App *a, KeyEvent *ev);
 bool app_completion_geometry(App *a, int *x, int *y, int *w, int *h,
-                             int *first, int *rows);
+int *first, int *rows);
 bool app_completion_suppresses_word(App *a, const char *word);
 
 #define APP_MENU_GROUPS 5
@@ -427,7 +433,7 @@ bool app_completion_suppresses_word(App *a, const char *word);
 
 void app_project_picker_open(App *a);
 void app_menu_tab_layout(App *a, int xs[APP_MENU_GROUPS],
-                         int ws[APP_MENU_GROUPS]);
+int ws[APP_MENU_GROUPS]);
 const char *app_menu_group_name(int group);
 int app_menu_group_size(int group);
 const char *app_menu_item_label(int group, int index);

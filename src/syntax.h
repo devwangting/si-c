@@ -16,7 +16,8 @@ typedef enum {
     HL_FUNC,
     HL_OP,
     HL_GLOBAL,
-    HL_LOCAL
+    HL_LOCAL,
+    HL_INACTIVE
 } HlKind;
 
 typedef struct {
@@ -27,16 +28,19 @@ typedef struct {
 
 typedef struct {
     unsigned char *states;
+    unsigned char *inactive;
     size_t count;
     size_t cap;
     uint64_t rev;
+    uint64_t macro_rev;
 } SyntaxCache;
 
 void syntax_init(SyntaxCache *syn);
 void syntax_free(SyntaxCache *syn);
+void syntax_set_project_macros(const StrList *macros);
 void syntax_ensure(SyntaxCache *syn, Buffer *b);
 int syntax_line_spans(SyntaxCache *syn, Buffer *b, int line,
-                      HlSpan *spans, int max_spans);
+HlSpan *spans, int max_spans);
 size_t syntax_keyword_count(void);
 const char *syntax_keyword_at(size_t index);
 size_t syntax_type_count(void);

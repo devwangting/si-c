@@ -85,6 +85,9 @@ int main(void)
     check_key("14;5~", KEY_CTRL_F4);
     check_key("1;5C", KEY_CTRL_RIGHT);
     check_key("1;3D", KEY_ALT_LEFT);
+    check_key("\x06", KEY_CTRL_ALT_F); /* ESC + Ctrl+F */
+    check_key("102;7u", KEY_CTRL_ALT_F); /* CSI-u Ctrl+Alt+F */
+    check_key("27;7;102~", KEY_CTRL_ALT_F); /* xterm modifyOtherKeys */
     check_key("5~", KEY_PGUP);
     check_key("6~", KEY_PGDN);
     check_key("1~", KEY_HOME);

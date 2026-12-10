@@ -66,6 +66,23 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   `using Alias = Type;` aliases expand to the target type. Tab/Enter accepts, Esc dismisses
   the current word; a single mouse click highlights, a double click accepts, and the wheel
   scrolls.
+- **Code folding**: control statements, functions, aggregates, and `#if` regions can be
+  collapsed from the editor gutter. The current foldable line shows `-`, and collapsed
+  headers keep `+` so they can always be reopened. When the cursor is on or inside a
+  block, the gutter draws an inner `┌ │ └` bracket for the nearest block; for an
+  `if / else if / else` chain it also draws an outer bracket for the complete chain. In
+  addition, the code indentation area draws a paired `┌ ... └` bracket for every
+  enclosing scope (function, class/struct, `for`, `if`, `while`, `#if`, ...). For an
+  `if / else if / else` chain, one code-area bracket spans the entire chain (the branch
+  brackets are folded into it), so the complete if scope is visible from the first `if`
+  to the final `}`. Nested scopes put their bracket one column before the header
+  indentation, so the top corner is visible on the `for`/`if`/`while` line and the
+  bottom corner on its closing line. Top-level scopes use the gap immediately left
+  of the first code column, so a function's bracket starts on its declaration line
+  and ends on its final `}`. Deeply nested code therefore shows every scope level
+  and both range boundaries at once. Braces in comments, strings, and `#define`
+  macro bodies are ignored; `#if/#else` branches are matched independently, so
+  alternative declarations sharing one closing brace do not corrupt surrounding folds.
 - **Code formatting**: `F6`, built-in `astyle --style=ansi`-style formatting that preserves
   preprocessor lines.
 - **Project compilation**: `Ctrl+F5` builds the whole project. A project Makefile is used when
@@ -77,6 +94,10 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   Quit (`Ctrl+Q`) remains in the **Help** menu.
 - **Variable highlighting**: `F8` highlights all occurrences of the current variable in the
   visible area and the CODE panel.
+- **Inactive code dimming**: comments and inactive preprocessor branches (`#if 0`,
+  `#ifdef` of undefined macros, unused `#else` branches) are drawn in gray.
+  Preprocessor directive lines themselves (`#if`, `#else`, `#endif`, ...) keep
+  their normal syntax color.
 - **tmux-style flat UI**: black work areas, thin `│`/`─` pane borders, green/black focused
   pane titles and status bar, yellow find/message highlights, and flat `[ _ ] [ □ ] [ × ]`
   window controls. No bevels or drop shadows.
@@ -96,9 +117,9 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
  SI-C - demo  [main.c]                                   [_] [□] [×]
  Project  Navigate  Compile  Format  Help
  FILE OUTLINE ────────────│ main.c ────────────────────│ PROJECT FILES (3) ─────────
- macro  GREETING       L4 │  1 │ #include <stdio.h>    │> main.c
- struct Point          L6 │  2 │ #include "util.h"     │  util.c
- typedef Point         L9 │ ...│                       │  util.h
+ macro  GREETING       L4 │  1 │ #include <stdio.h>    │> main.c     │ ./
+ struct Point          L6 │  2 │ #include "util.h"     │  util.c     │ ./
+ typedef Point         L9 │ ...│                       │  util.h     │ ./
  fn     helper        L11 │ 18 │     Point p = {1, 2}; │
  fn     main          L16 │ 19 │     printf(...);      │
  var    global_counter L23│ 20 │     return add(...);  │
@@ -114,6 +135,8 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 Panes are separated by tmux-style thin `│`/`─` borders. The focused pane's title and the
 separators around it are green; the bottom status bar is green with black text. The
 top-right window controls are flat `[ _ ] [ □ ] [ × ]` text buttons.
+The PROJECT FILES pane uses two columns: the file name on the left and its directory
+path (relative to the project root, with a trailing `/`) on the right.
 All four splitters can be dragged with the mouse: left column/editor, editor/right column,
 editor/CODE, and file list/CALL FLOW. Hovering over a splitter shows `↔` / `↕` handles and
 the current ratio.
@@ -229,6 +252,7 @@ or quick checks:
 | `Ctrl+F3` | Focus CALL FLOW in the bottom right |
 | `Ctrl+F4` / `Esc` | Focus the editor |
 | `F7` | Focus the PROJECT FILES filter/list in the top right |
+| `Ctrl+Alt+F` | Activate the PROJECT FILES filter input |
 | `Tab` / `Shift+Tab` | Cycle through the five panels |
 | `Ctrl+T` | Cycle focus |
 | `Alt/Option+M` | Open the top drop-down menu |
@@ -268,7 +292,7 @@ active, `Tab` focuses that list instead; `Esc` closes the list and returns to ed
 | `Ctrl+S` | Save the current file |
 | `Ctrl+A` | Select all text in the editor |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+F` | Find in file / find next |
+| `Ctrl+F` | Open the find prompt for a new search |
 | `F3` | Find next using the last search (current file) |
 | `F4` | Find previous using the last search (current file) |
 | `F8` | Highlight/unhighlight the current variable |
@@ -409,6 +433,14 @@ and `Press Alt/Option+R to build call/variable tables`; it does not rebuild sile
 
 - Keywords, user types, functions, strings, numbers, and macros/preprocessor lines are
   colored separately.
+- Comments (`//` and `/* ... */`) are dim gray.
+- Inactive preprocessor branches are grayed, including `#if 0`, `#ifdef` of an
+  undefined macro, and the unused side of `#else` / `#elif`. Only ordinary code
+  lines inside the inactive branch are gray; preprocessor directive lines
+  (`#if`, `#else`, `#endif`, `#include`, ...) keep their normal color. Undefined
+  macro names inside `#if` / `#ifdef` / `#ifndef` / `#elif` are grayed as well.
+  Definedness combines file-local `#define` / `#undef` in source order, macros from
+  the project index, and common compiler built-ins.
 - **Global variables and enum constants are red; function locals/parameters are light blue**.
 - Locals are approximated with function-level scope; locals take precedence when names
   collide.
@@ -463,6 +495,20 @@ Format: [c] current file  [a] all files  [Esc] cancel
   key to restore. `□` maximizes the editor (hides the side panes and CODE pane); the button
   becomes `❐` and clicking it restores the five-pane layout.
 - Click any panel to focus it; click again to open a file/jump to a symbol.
+- Click the `-`/`+` fold marker between the line number and the vertical separator to
+  collapse or expand a block. An expanded block shows `-` only on the cursor line;
+  collapsed headers keep `+`. When the cursor is on or inside a block, two gutter
+  columns show its extent: the inner `┌ │ └` bracket is the nearest block, and the
+  outer bracket is the complete `if / else if / else` chain when there is one. The
+  code indentation area also draws a paired `┌ ... └` bracket for every enclosing
+  scope. Nested brackets sit one column before their header indentation, so the top
+  corner is on the `for`/`if`/`while` line and the bottom corner on its closing line.
+  Top-level brackets use the gap left of the first code column, so a function's
+  bracket runs from its declaration line through its final `}`. All nesting levels
+  (function / class / for / if / while / `#if`) and both range boundaries are visible
+  in one frame. Up/Down, page keys, the wheel, and mouse row
+  mapping all skip hidden lines, and jumping into a collapsed block unfolds it
+  automatically.
 - Completion list: single-click selects, double-click accepts, the wheel scrolls; clicking
   outside the list closes it.
 - Right-click in the editor opens the Copy/Paste menu; right-click elsewhere opens the
@@ -481,9 +527,10 @@ Format: [c] current file  [a] all files  [Esc] cancel
 src/
   si.h         shared types, containers, limit constants
   util.c       strings/paths/directory traversal/UTF-8/atomic file writes
-  text.c       editable buffer, line index, undo/redo, find, word boundaries
+  text.c       editable buffer, line index, fold visibility, undo/redo, find, word boundaries
   syntax.c     C/C++ syntax highlighting via a line-based state machine
-  index.c      project scanning, lexing, symbol/reference/text search, index cache
+  index.c      project scanning, lexing, fold-range detection, symbol/reference/text search,
+               index cache
   compile.c    compiler/make detection, build plans, child process and output capture
   term.c       POSIX termios + ANSI; Windows console development backend; key decoding
   app.c        application state, focus, editing actions, search, navigation, main loop
@@ -511,15 +558,15 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 388 checks, 0 failures
-test_keys:  32 checks, 0 failures
-ui_smoke:  477 checks, 0 failures
+test_core: 505 checks, 0 failures
+test_keys:  35 checks, 0 failures
+ui_smoke:  515 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this
-machine. Tests cover buffer editing, UTF-8, syntax highlighting, project indexing, call
-relations, state history, compiler detection/build plans, terminal key/mouse decoding,
-five-panel rendering, the compile window, and the main UI actions.
+machine. Tests cover buffer editing, UTF-8, syntax highlighting, code folding, project
+indexing, call relations, state history, compiler detection/build plans, terminal key/mouse
+decoding, five-panel rendering, the compile window, and the main UI actions.
 
 Linux uses the same POSIX code path; it is recommended to run
 `make clean && make -j && make test` first on Linux. The Windows console backend is mainly
@@ -546,6 +593,10 @@ for development and testing and is not a primary target platform.
   registering `h` later are not followed.
 - Preprocessor conditionals are not expanded; the indexer scans as many `#if` / `#else`
   branches as possible and may list symbols from branches that are not actually compiled.
+- Inactive-code graying is heuristic: function-like macros are not expanded,
+  backslash-continued `#if` conditions are not joined, and macros defined only in
+  system headers or on the compiler command line are unknown. Such branches may be
+  grayed incorrectly.
 - Local variables use a function-level symbol table; block-level `{}` scopes are
   approximated at function level. Inserting or deleting lines before a function
   temporarily shifts indexed line numbers; press `F5` to rebuild when needed.
@@ -559,6 +610,15 @@ for development and testing and is not a primary target platform.
   with the wheel / `PgUp` / `PgDn`.
 - The definition candidate list follows the cursor and never opens a modal window; it
   also does not take keys away from the compile output window.
+- Code folding is brace/preprocessor based rather than a full C/C++ parser. `#if` /
+  `#else` branches are matched independently and alternative branches that share one
+  closing brace are grouped, but highly unusual brace splits can still be approximated.
+  The full `if / else if / else` guide links braced branches; an unbraced or single-line
+  branch ends the chain at the previous branch. Nested code-area scope guides are drawn
+  in the line's leading whitespace, one column before the header indentation; top-level
+  scopes use the gutter gap left of the first code column, so their bracket still spans
+  the declaration line and the closing brace. Fold state is kept per open buffer for the
+  session and is not saved in `.si-c-state`.
 - Mouse drag selection and ordinary line editing are available, but there is no column
   selection, multiple cursors, split view, LSP, ctags import, or persistent symbol database.
 - Compilation uses the project Makefile when present; otherwise it runs a simple direct

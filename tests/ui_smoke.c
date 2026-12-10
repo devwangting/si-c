@@ -107,11 +107,28 @@ int main(int argc, char **argv)
     state_positions_init(&a.positions);
     a.project = p;
     app_rebuild_globals(&a);
+    {
+        const char *ptext =
+            "#ifdef GREETING\n"
+            "int macro_on;\n"
+            "#else\n"
+            "int macro_off;\n"
+            "#endif\n";
+        Buffer *tb = buf_create("<macro-test>", ptext, strlen(ptext));
+        HlSpan sp[32];
+        int n = syntax_line_spans(&tb->syn, tb, 1, sp,
+                                  (int)SI_ARRAY_LEN(sp));
+        check(n > 0 && sp[0].kind != HL_INACTIVE,
+              "project macros feed conditional highlighting");
+        buf_free(tb);
+    }
     a.active = -1;
     a.prompt = PROMPT_NONE;
     a.focus = FOCUS_EDITOR;
     app_use_theme(&a, NULL);
     check(strcmp(a.theme.name, "win95") == 0, "win95 is the default theme");
+    check(a.theme.syn[HL_INACTIVE] != a.theme.syn[HL_NORMAL],
+          "inactive code has its own syntax color");
     app_use_theme(&a, "dark");
     check(strcmp(a.theme.name, "dark") == 0, "dark theme remains available");
     app_render(&a);
@@ -142,6 +159,29 @@ int main(int argc, char **argv)
     b = app_buffer(&a);
     check(b != NULL, "buffer opened");
     check(a.outline.count > 0, "file outline populated");
+    /* The cursor and mouse origin must both start at the first code cell. */
+    {
+        int text_x;
+        int vcol = 4;
+
+        b->scroll_line = 0;
+        b->scroll_col = 0;
+        b->cursor = (int)buf_line_start(b, 0) + vcol;
+        b->goal_col = vcol;
+        app_layout(&a);
+        text_x = a.lw + 1 + a.gutter_w + 5;
+        app_render(&a);
+        check(a.show_cursor, "editor shows its cursor");
+        check(a.cursor_x == text_x + vcol && a.cursor_y == a.content_top,
+              "editor cursor sits after the typed character");
+        b->cursor = (int)buf_line_start(b, 0);
+        app_layout(&a);
+        app_render(&a);
+        app_handle_mouse_event(&a, text_x, a.content_top, 0, false);
+        app_layout(&a);
+        check(b->cursor == (int)buf_line_start(b, 0),
+              "mouse click on the first text cell maps to column zero");
+    }
     {
         BufMatch cm;
         check(buf_find(b, "int result = 0, other;", 0, true, false, &cm),
@@ -177,6 +217,138 @@ int main(int argc, char **argv)
         free(rerr);
     }
     app_render(&a);
+
+    /* Code folding: marker click, hidden lines, and cursor skipping. */
+    {
+        BufMatch alt;
+        BufMatch body;
+        BufMatch other;
+        int start_line;
+        int body_line;
+        int other_line;
+        int fold_start = 0;
+        int fold_end = 0;
+        int marker_x = a.lw + 1 + a.gutter_w + 1;
+        int y;
+        bool folded = false;
+
+        check(buf_find(b, "static int branch_alt", 0, true, false, &alt),
+              "find first preprocessor branch function");
+        check(buf_find(b, "if (callback_target(1))", 0, true, false, &body),
+              "find code inside the branch function");
+        start_line = buf_line_of_offset(b, alt.pos);
+        body_line = buf_line_of_offset(b, body.pos);
+        b->cursor = (int)buf_line_start(b, start_line);
+        b->goal_col = 0;
+        app_ensure_visible(&a);
+        app_render(&a);
+        check(buffer_fold_range(b, start_line, &fold_start, &fold_end, &folded) &&
+                  !folded,
+              "branch function is foldable");
+        b->cursor = (int)buf_line_start(b, body_line);
+        b->goal_col = 0;
+        app_ensure_visible(&a);
+        app_render(&a);
+        check(a.fold_guide_active && a.fold_guide_end == fold_end,
+              "guide line covers the enclosing block");
+        b->cursor = (int)buf_line_start(b, start_line);
+        b->goal_col = 0;
+        app_ensure_visible(&a);
+        app_render(&a);
+        check(a.fold_guide_active && a.fold_guide_start == start_line,
+              "guide line appears for the block header");
+        check(buffer_line_visible(b, body_line),
+              "branch body is visible before folding");
+        y = a.content_top + buffer_visible_index(b, start_line) -
+            buffer_visible_index(b, b->scroll_line);
+        check(y >= a.content_top && y < a.content_top + a.top_h,
+              "fold marker row is on screen");
+        app_handle_mouse_event(&a, marker_x, y, 0, false);
+        app_render(&a);
+        check(buffer_fold_range(b, start_line, NULL, NULL, &folded) && folded,
+              "clicking the gutter marker folds the block");
+        check(!buffer_line_visible(b, body_line),
+              "folded branch body is hidden");
+        check(strstr(a.status, "Folded") != NULL,
+              "folding reports the block");
+        check(!a.fold_guide_active,
+              "folded block does not draw the guide line");
+
+        key(&a, KEY_DOWN, NULL);
+        {
+            int cursor_line = buf_line_of_offset(b, (size_t)b->cursor);
+            check(cursor_line > start_line,
+                  "down moves past the folded range");
+            check(buffer_line_visible(b, cursor_line),
+                  "cursor never lands on a hidden line");
+        }
+
+        b->cursor = (int)buf_line_start(b, start_line);
+        b->goal_col = 0;
+        app_ensure_visible(&a);
+        app_render(&a);
+        y = a.content_top + buffer_visible_index(b, start_line) -
+            buffer_visible_index(b, b->scroll_line);
+        app_handle_mouse_event(&a, marker_x, y, 0, false);
+        app_render(&a);
+        check(buffer_fold_range(b, start_line, NULL, NULL, &folded) &&
+                  !folded,
+              "clicking + unfolds the block");
+        check(buffer_line_visible(b, body_line),
+              "unfolded branch body is visible again");
+        check(a.fold_guide_active && a.fold_guide_start == start_line,
+              "unfolded block shows the guide line again");
+
+        check(buf_find(b, "static int branch_main", 0, true, false, &other),
+              "find second preprocessor branch function");
+        other_line = buf_line_of_offset(b, other.pos);
+        check(buffer_fold_range(b, other_line, NULL, NULL, &folded),
+              "second #else branch is foldable too");
+        check(buffer_fold_range(b, start_line, NULL, NULL, &folded),
+              "first branch stays foldable after the shared close");
+
+        /* if / else-if / else draws both the full chain and the nearest branch. */
+        {
+            const char *tmp = "tests/fixtures/demo/chain_tmp.c";
+            const char *src =
+                "int chain_demo(void)\n"
+                "{\n"
+                "    if (a) {\n"
+                "        x();\n"
+                "    } else if (b) {\n"
+                "        y();\n"
+                "    } else {\n"
+                "        z();\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n";
+            char *werr = NULL;
+            BufMatch ym;
+
+            remove(tmp);
+            check(file_write_atomic(tmp, src, strlen(src), &werr),
+                  "write if-chain fixture");
+            free(werr);
+            app_open_path(&a, "chain_tmp.c", 1, false);
+            b = app_buffer(&a);
+            check(b && buf_find(b, "y();", 0, true, false, &ym),
+                  "find else-if body");
+            b->cursor = (int)buf_line_start(b,
+                                            buf_line_of_offset(b, ym.pos));
+            b->goal_col = 0;
+            app_ensure_visible(&a);
+            app_render(&a);
+            check(a.fold_chain_active && a.fold_chain_start == 2 &&
+                      a.fold_chain_end == 8,
+                  "full if/else chain guide");
+            check(a.fold_guide_active && a.fold_guide_start == 4 &&
+                      a.fold_guide_end == 6,
+                  "nearest else-if branch guide");
+            remove(tmp);
+        }
+        app_open_file_index(&a, fi, 1, 0, false);
+        b = app_buffer(&a);
+    }
 
     /* Hovering a splitter arms the resize indicator before any drag. */
     app_handle_mouse_event(&a, a.lw, a.content_top + 4, 35, false);
@@ -301,6 +473,17 @@ int main(int argc, char **argv)
         check(a.file_filter_len == 0, "Esc clears the zzz filter");
         key(&a, KEY_ESC, NULL);
         check(a.focus == FOCUS_EDITOR, "second Esc returns to editor");
+
+        key(&a, KEY_F7, NULL);
+        a.file_sel = ui;
+        a.file_scroll = 1;
+        key(&a, KEY_CHAR, "c");
+        check(a.file_sel == mi,
+              "typing restarts the filtered list at the first match");
+        check(a.file_scroll == 0, "typing scrolls the file list back to top");
+        key(&a, KEY_ESC, NULL);
+        check(a.file_filter_len == 0, "Esc clears the c filter");
+        key(&a, KEY_ESC, NULL);
         app_open_file_index(&a, mi, 1, 0, false);
     }
 
@@ -436,7 +619,7 @@ int main(int argc, char **argv)
         b->scroll_line = 17 - (a.top_h - 2);
         if (b->scroll_line < 0)
             b->scroll_line = 0;
-        text_x = a.lw + 1 + a.gutter_w + 3;
+        text_x = a.lw + 1 + a.gutter_w + 5;
         select_y = a.content_top + a.top_h - 2;
         app_handle_mouse_event(&a, text_x, select_y, 0, false);
         app_handle_mouse_event(&a, text_x + 5, select_y, 32, false);
@@ -444,7 +627,7 @@ int main(int argc, char **argv)
     }
     check(a.has_selection, "mouse drag creates selection");
     {
-        int cx = a.lw + 1 + a.gutter_w + 4;
+        int cx = a.lw + 1 + a.gutter_w + 5;
         int cy = select_y;
         app_handle_mouse_event(&a, cx, cy, 2, false);
         check(a.context_menu_active && a.context_menu_copy,
@@ -486,7 +669,7 @@ int main(int argc, char **argv)
         check(!buf_is_dirty(app_buffer(&a)), "paste insert undone");
     }
     {
-        int cx = a.lw + 1 + a.gutter_w + 4;
+        int cx = a.lw + 1 + a.gutter_w + 5;
         int cy = select_y;
         app_handle_mouse_event(&a, cx, cy, 2, false);
         check(a.context_menu_active && a.context_menu_paste,
@@ -658,7 +841,7 @@ int main(int argc, char **argv)
     }
 
     len_before = b->len;
-    check(app_help_line_count() == 40, "help has 40 entries");
+    check(app_help_line_count() == 41, "help has 41 entries");
     check(strcmp(app_help_line(0), "F1  Help") == 0,
           "help starts with F1");
     check(strcmp(app_help_line(2), "F3  Find next") == 0,
@@ -669,6 +852,8 @@ int main(int argc, char **argv)
           "help first column ends with F10");
     check(strcmp(app_help_line(10), "F12 Definition") == 0,
           "help continues with F12");
+    check(strcmp(app_help_line(40), "Ctrl+Alt+F Filter") == 0,
+          "help lists the file filter shortcut");
 
     key(&a, KEY_F1, NULL);
     check(a.help, "help opened");
@@ -721,6 +906,13 @@ int main(int argc, char **argv)
     type_text(&a, "return");
     key(&a, KEY_ENTER, NULL);
     check(a.find_len == 6, "find highlighted");
+    key(&a, 6, NULL); /* Ctrl+F again reopens the prompt */
+    check(a.prompt == PROMPT_FIND && a.prompt_len == 0,
+          "Ctrl+F reopens an empty find prompt");
+    type_text(&a, "value");
+    key(&a, KEY_ENTER, NULL);
+    check(a.find_len == 5 && strcmp(a.last_find, "value") == 0,
+          "second Ctrl+F searches a new keyword");
     {
         BufMatch vm;
         int line;
@@ -734,7 +926,7 @@ int main(int argc, char **argv)
                                   (size_t)app_buffer(&a)->cursor);
         col = buf_visual_col(app_buffer(&a),
                              (size_t)app_buffer(&a)->cursor);
-        mx = a.lw + 1 + a.gutter_w + 3 + col -
+        mx = a.lw + 1 + a.gutter_w + 5 + col -
              app_buffer(&a)->scroll_col;
         my = a.content_top + line - app_buffer(&a)->scroll_line;
         app_handle_mouse_event(&a, mx, my, 35, false);
@@ -771,7 +963,7 @@ int main(int argc, char **argv)
         wb->cursor = (int)wm.pos + 2; /* inside the identifier */
         wb->goal_col = buf_visual_col(wb, (size_t)wb->cursor);
         wb->scroll_col = 3;
-        mx = a.lw + 1 + a.gutter_w + 3;
+        mx = a.lw + 1 + a.gutter_w + 5;
         my = a.content_top +
              buf_line_of_offset(wb, (size_t)wb->cursor) - wb->scroll_line;
         start_line = buf_line_of_offset(wb, (size_t)wm.pos);
@@ -1700,6 +1892,10 @@ int main(int argc, char **argv)
     key(&a, 8, NULL); /* Ctrl+H */
     check(a.help, "Ctrl+H help");
     key(&a, KEY_ESC, NULL);
+    a.focus = FOCUS_EDITOR;
+    key(&a, KEY_CTRL_ALT_F, NULL);
+    check(a.focus == FOCUS_PROJECT,
+          "Ctrl+Alt+F focuses the file filter");
     key(&a, KEY_F7, NULL);
     check(a.focus == FOCUS_PROJECT, "F7 focuses project files");
     {

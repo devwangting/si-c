@@ -59,6 +59,7 @@ enum {
     KEY_SHIFT_F12,
     KEY_CTRL_F3,
     KEY_CTRL_F4,
+    KEY_CTRL_ALT_F,
     KEY_MOUSE,
     KEY_ALT_CHAR
 };
@@ -80,14 +81,14 @@ void term_shutdown(void);
 void term_get_size(int *rows, int *cols);
 int term_read_key(KeyEvent *ev);
 int term_read_key_timeout(KeyEvent *ev, int timeout_ms);
-                              /* 0 = timeout/resize, <0 = EOF */
+/* 0 = timeout/resize, <0 = EOF */
 int term_poll_key(KeyEvent *ev); /* 0 = no pending input */
 long term_now_ms(void);       /* monotonic milliseconds */
 void term_write(const char *data, size_t len);
 void term_mouse_hover(bool on);
 
 /* Decode a terminal sequence without reading stdin.  Exposed for tests:
- * seq is the bytes after ESC (for example "A", "12~", "[B", "<0;5;3M"). */
+* seq is the bytes after ESC (for example "A", "12~", "[B", "<0;5;3M"). */
 int term_decode_sequence(const char *seq, int len, KeyEvent *ev);
 
 #endif /* SI_TERM_H */

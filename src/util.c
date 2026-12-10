@@ -38,7 +38,7 @@ void *xmalloc(size_t n)
 {
     void *p = malloc(n ? n : 1);
     if (!p)
-        oom();
+    oom();
     return p;
 }
 
@@ -46,7 +46,7 @@ void *xcalloc(size_t n, size_t size)
 {
     void *p = calloc(n ? n : 1, size ? size : 1);
     if (!p)
-        oom();
+    oom();
     return p;
 }
 
@@ -54,7 +54,7 @@ void *xrealloc(void *p, size_t n)
 {
     void *q = realloc(p, n ? n : 1);
     if (!q)
-        oom();
+    oom();
     return q;
 }
 
@@ -63,7 +63,7 @@ char *xstrdup(const char *s)
     size_t n;
     char *p;
     if (!s)
-        return NULL;
+    return NULL;
     n = strlen(s);
     p = xmalloc(n + 1);
     memcpy(p, s, n + 1);
@@ -101,7 +101,7 @@ void str_reserve(Str *s, size_t need)
 {
     size_t cap;
     if (need <= s->cap)
-        return;
+    return;
     cap = s->cap ? s->cap : 128;
     while (cap < need) {
         if (cap > SIZE_MAX / 2) {
@@ -118,13 +118,13 @@ void str_clear(Str *s)
 {
     s->len = 0;
     if (s->data)
-        s->data[0] = '\0';
+    s->data[0] = '\0';
 }
 
 void str_append(Str *s, const char *data, size_t len)
 {
     if (!len)
-        return;
+    return;
     str_reserve(s, s->len + len + 1);
     memcpy(s->data + s->len, data, len);
     s->len += len;
@@ -202,7 +202,7 @@ void strlist_free(StrList *l)
 {
     size_t i;
     for (i = 0; i < l->count; i++)
-        free(l->items[i]);
+    free(l->items[i]);
     free(l->items);
     l->items = NULL;
     l->count = 0;
@@ -228,7 +228,7 @@ static int cmp_cstr(const void *a, const void *b)
 void strlist_sort(StrList *l)
 {
     if (l->count > 1)
-        qsort(l->items, l->count, sizeof(*l->items), cmp_cstr);
+    qsort(l->items, l->count, sizeof(*l->items), cmp_cstr);
 }
 
 bool strlist_contains_n(const StrList *l, const char *s, size_t len)
@@ -236,20 +236,20 @@ bool strlist_contains_n(const StrList *l, const char *s, size_t len)
     size_t lo = 0;
     size_t hi = l->count;
     if (!s || len == 0)
-        return false;
+    return false;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         const char *item = l->items[mid];
         int cmp = strncmp(item, s, len);
         if (cmp == 0) {
             if (item[len] == '\0')
-                return true;
+            return true;
             cmp = 1; /* item is longer, so key sorts before item */
         }
         if (cmp < 0)
-            lo = mid + 1;
+        lo = mid + 1;
         else
-            hi = mid;
+        hi = mid;
     }
     return false;
 }
@@ -261,7 +261,7 @@ bool strlist_contains_n(const StrList *l, const char *s, size_t len)
 static int lower_ascii(int c)
 {
     if (c >= 'A' && c <= 'Z')
-        return c + ('a' - 'A');
+    return c + ('a' - 'A');
     return c;
 }
 
@@ -269,7 +269,7 @@ bool str_ieq(const char *a, const char *b)
 {
     while (*a && *b) {
         if (lower_ascii((unsigned char)*a) != lower_ascii((unsigned char)*b))
-            return false;
+        return false;
         a++;
         b++;
     }
@@ -282,7 +282,7 @@ int str_icmp(const char *a, const char *b)
         int ca = lower_ascii((unsigned char)*a);
         int cb = lower_ascii((unsigned char)*b);
         if (ca != cb)
-            return ca - cb;
+        return ca - cb;
         a++;
         b++;
     }
@@ -293,21 +293,21 @@ bool str_icontains(const char *haystack, const char *needle)
 {
     size_t nl;
     if (!needle || !*needle)
-        return true;
+    return true;
     if (!haystack)
-        return false;
+    return false;
     nl = strlen(needle);
     for (; *haystack; haystack++) {
         size_t i;
         for (i = 0; i < nl; i++) {
             if (!haystack[i])
-                return false;
+            return false;
             if (lower_ascii((unsigned char)haystack[i]) !=
-                lower_ascii((unsigned char)needle[i]))
-                break;
+            lower_ascii((unsigned char)needle[i]))
+            break;
         }
         if (i == nl)
-            return true;
+        return true;
     }
     return false;
 }
@@ -317,9 +317,9 @@ char *str_trim_dup(const char *s, size_t n)
     size_t a = 0;
     size_t b = n;
     while (a < b && isspace((unsigned char)s[a]))
-        a++;
+    a++;
     while (b > a && isspace((unsigned char)s[b - 1]))
-        b--;
+    b--;
     return xstrndup(s + a, b - a);
 }
 
@@ -342,22 +342,22 @@ char *path_join(const char *a, const char *b)
     bool need_sep;
     char *out;
     if (!a || !*a)
-        return xstrdup(b ? b : "");
+    return xstrdup(b ? b : "");
     if (!b || !*b)
-        return xstrdup(a);
+    return xstrdup(a);
 #if defined(_WIN32)
     if (b[0] == '/' || b[0] == '\\' || (isalpha((unsigned char)b[0]) && b[1] == ':'))
-        return xstrdup(b);
+    return xstrdup(b);
 #else
     if (b[0] == '/')
-        return xstrdup(b);
+    return xstrdup(b);
 #endif
     alen = strlen(a);
     need_sep = !is_sep(a[alen - 1]);
     out = xmalloc(alen + (need_sep ? 1 : 0) + strlen(b) + 1);
     memcpy(out, a, alen);
     if (need_sep)
-        out[alen++] = '/';
+    out[alen++] = '/';
     strcpy(out + alen, b);
     return out;
 }
@@ -367,22 +367,22 @@ char *path_abs(const char *path)
 #if defined(_WIN32)
     char *p = _fullpath(NULL, path, 0);
     if (p)
-        return p;
+    return p;
 #else
     char *p = realpath(path, NULL);
     if (p)
-        return p;
+    return p;
 #endif
     if (path[0] == '/' || (isalpha((unsigned char)path[0]) && path[1] == ':'))
-        return xstrdup(path);
+    return xstrdup(path);
     {
         char cwd[PATH_MAX];
 #if defined(_WIN32)
         if (_getcwd(cwd, sizeof(cwd)))
-            return path_join(cwd, path);
+        return path_join(cwd, path);
 #else
         if (getcwd(cwd, sizeof(cwd)))
-            return path_join(cwd, path);
+        return path_join(cwd, path);
 #endif
     }
     return xstrdup(path);
@@ -393,15 +393,15 @@ char *path_dirname(const char *path)
     char *out = xstrdup(path);
     size_t n = strlen(out);
     while (n > 1 && is_sep(out[n - 1]))
-        out[--n] = '\0';
+    out[--n] = '\0';
     while (n > 0 && !is_sep(out[n - 1]))
-        n--;
+    n--;
     if (n == 0) {
         free(out);
         return xstrdup(".");
     }
     while (n > 1 && is_sep(out[n - 1]))
-        n--;
+    n--;
     out[n] = '\0';
     if (!*out) {
         free(out);
@@ -415,10 +415,10 @@ const char *path_basename(const char *path)
     const char *p = path;
     const char *last = path;
     if (!path)
-        return "";
+    return "";
     for (; *p; p++) {
         if (is_sep(*p))
-            last = p + 1;
+        last = p + 1;
     }
     return last;
 }
@@ -472,10 +472,10 @@ bool has_source_ext(const char *path)
     const char *ext = ext_of(path);
     size_t i;
     if (!*ext)
-        return false;
+    return false;
     for (i = 0; i < SI_ARRAY_LEN(exts); i++) {
         if (str_ieq(ext, exts[i]))
-            return true;
+        return true;
     }
     return false;
 }
@@ -484,7 +484,7 @@ void path_to_slashes(char *s)
 {
     for (; *s; s++) {
         if (*s == '\\')
-            *s = '/';
+        *s = '/';
     }
 }
 
@@ -496,10 +496,10 @@ void path_shorten(const char *path, int width, char *out, size_t out_size)
     int budget;
 
     if (out_size == 0)
-        return;
+    return;
     out[0] = '\0';
     if (!path || width <= 0)
-        return;
+    return;
 
     len = strlen(path);
     if (utf8_text_width(path, len) <= width) {
@@ -520,9 +520,9 @@ void path_shorten(const char *path, int width, char *out, size_t out_size)
         int n = utf8_decode(path + prev, start - prev, &cp);
         int cw = n > 0 ? utf8_cp_width(cp) : 1;
         if (n <= 0)
-            n = 1;
+        n = 1;
         if (w + cw > budget)
-            break;
+        break;
         w += cw;
         start = prev;
     }
@@ -539,7 +539,7 @@ void path_shorten(const char *path, int width, char *out, size_t out_size)
 /* ------------------------------------------------------------------ */
 
 bool file_read_all(const char *path, size_t max_size,
-                   char **out, size_t *out_len, char **err)
+char **out, size_t *out_len, char **err)
 {
     FILE *f;
     long size;
@@ -548,43 +548,43 @@ bool file_read_all(const char *path, size_t max_size,
     *out = NULL;
     *out_len = 0;
     if (err)
-        *err = NULL;
+    *err = NULL;
 
     if (!path_is_file(path)) {
         if (err)
-            *err = xasprintf("not a regular file: %s", path);
+        *err = xasprintf("not a regular file: %s", path);
         return false;
     }
 
     f = fopen(path, "rb");
     if (!f) {
         if (err)
-            *err = xasprintf("cannot open %s: %s", path, strerror(errno));
+        *err = xasprintf("cannot open %s: %s", path, strerror(errno));
         return false;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
         if (err)
-            *err = xasprintf("cannot seek %s: %s", path, strerror(errno));
+        *err = xasprintf("cannot seek %s: %s", path, strerror(errno));
         fclose(f);
         return false;
     }
     size = ftell(f);
     if (size < 0) {
         if (err)
-            *err = xasprintf("cannot size %s: %s", path, strerror(errno));
+        *err = xasprintf("cannot size %s: %s", path, strerror(errno));
         fclose(f);
         return false;
     }
     if ((unsigned long)size > max_size) {
         if (err)
-            *err = xasprintf("%s is too large (%ld bytes, limit %lu)",
-                             path, size, (unsigned long)max_size);
+        *err = xasprintf("%s is too large (%ld bytes, limit %lu)",
+        path, size, (unsigned long)max_size);
         fclose(f);
         return false;
     }
     if (fseek(f, 0, SEEK_SET) != 0) {
         if (err)
-            *err = xasprintf("cannot rewind %s: %s", path, strerror(errno));
+        *err = xasprintf("cannot rewind %s: %s", path, strerror(errno));
         fclose(f);
         return false;
     }
@@ -592,7 +592,7 @@ bool file_read_all(const char *path, size_t max_size,
     data = xmalloc((size_t)size + 1);
     if (size > 0 && fread(data, 1, (size_t)size, f) != (size_t)size) {
         if (err)
-            *err = xasprintf("cannot read %s: %s", path, strerror(errno));
+        *err = xasprintf("cannot read %s: %s", path, strerror(errno));
         free(data);
         fclose(f);
         return false;
@@ -607,38 +607,39 @@ bool file_read_all(const char *path, size_t max_size,
 
 #if defined(_WIN32)
 bool file_write_atomic(const char *path, const char *data, size_t len,
-                       char **err)
+char **err)
 {
     char tmp[PATH_MAX];
     FILE *f;
     int pid = (int)_getpid();
     if (err)
-        *err = NULL;
+    *err = NULL;
     snprintf(tmp, sizeof(tmp), "%s.si-tmp-%d", path, pid);
     f = fopen(tmp, "wb");
     if (!f) {
         if (err)
-            *err = xasprintf("cannot create %s: %s", tmp, strerror(errno));
+        *err = xasprintf("cannot create %s: %s", tmp, strerror(errno));
         return false;
     }
     if (len && fwrite(data, 1, len, f) != len) {
         if (err)
-            *err = xasprintf("cannot write %s: %s", tmp, strerror(errno));
+        *err = xasprintf("cannot write %s: %s", tmp, strerror(errno));
         fclose(f);
         remove(tmp);
         return false;
     }
     if (fflush(f) != 0 || fclose(f) != 0) {
         if (err)
-            *err = xasprintf("cannot flush %s: %s", tmp, strerror(errno));
+        *err = xasprintf("cannot flush %s: %s", tmp, strerror(errno));
         remove(tmp);
         return false;
     }
     if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING |
-                                 MOVEFILE_WRITE_THROUGH)) {
+    MOVEFILE_WRITE_THROUGH))
+    {
         if (err)
-            *err = xasprintf("cannot replace %s (error %lu)", path,
-                             (unsigned long)GetLastError());
+        *err = xasprintf("cannot replace %s (error %lu)", path,
+        (unsigned long)GetLastError());
         remove(tmp);
         return false;
     }
@@ -646,7 +647,7 @@ bool file_write_atomic(const char *path, const char *data, size_t len,
 }
 #else
 bool file_write_atomic(const char *path, const char *data, size_t len,
-                       char **err)
+char **err)
 {
     char *dir = path_dirname(path);
     char *tmp;
@@ -656,28 +657,28 @@ bool file_write_atomic(const char *path, const char *data, size_t len,
     bool have_mode = stat(path, &st) == 0;
 
     if (err)
-        *err = NULL;
+    *err = NULL;
 
     tmp = xasprintf("%s/.si-tmp-XXXXXX", dir);
     fd = mkstemp(tmp);
     if (fd < 0) {
         if (err)
-            *err = xasprintf("cannot create temporary file in %s: %s",
-                             dir, strerror(errno));
+        *err = xasprintf("cannot create temporary file in %s: %s",
+        dir, strerror(errno));
         free(tmp);
         free(dir);
         return false;
     }
     if (have_mode)
-        (void)fchmod(fd, st.st_mode & 0777);
+    (void)fchmod(fd, st.st_mode & 0777);
 
     while (off < len) {
         ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR)
-                continue;
+            continue;
             if (err)
-                *err = xasprintf("write %s: %s", tmp, strerror(errno));
+            *err = xasprintf("write %s: %s", tmp, strerror(errno));
             close(fd);
             unlink(tmp);
             free(tmp);
@@ -688,7 +689,7 @@ bool file_write_atomic(const char *path, const char *data, size_t len,
     }
     if (fsync(fd) != 0) {
         if (err)
-            *err = xasprintf("fsync %s: %s", tmp, strerror(errno));
+        *err = xasprintf("fsync %s: %s", tmp, strerror(errno));
         close(fd);
         unlink(tmp);
         free(tmp);
@@ -697,7 +698,7 @@ bool file_write_atomic(const char *path, const char *data, size_t len,
     }
     if (close(fd) != 0) {
         if (err)
-            *err = xasprintf("close %s: %s", tmp, strerror(errno));
+        *err = xasprintf("close %s: %s", tmp, strerror(errno));
         unlink(tmp);
         free(tmp);
         free(dir);
@@ -705,8 +706,8 @@ bool file_write_atomic(const char *path, const char *data, size_t len,
     }
     if (rename(tmp, path) != 0) {
         if (err)
-            *err = xasprintf("rename %s -> %s: %s", tmp, path,
-                             strerror(errno));
+        *err = xasprintf("rename %s -> %s: %s", tmp, path,
+        strerror(errno));
         unlink(tmp);
         free(tmp);
         free(dir);
@@ -723,16 +724,16 @@ bool path_stat_info(const char *path, long long *size, long long *mtime)
 #if defined(_WIN32)
     struct _stat64 st;
     if (_stat64(path, &st) != 0)
-        return false;
+    return false;
 #else
     struct stat st;
     if (stat(path, &st) != 0)
-        return false;
+    return false;
 #endif
     if (size)
-        *size = (long long)st.st_size;
+    *size = (long long)st.st_size;
     if (mtime)
-        *mtime = (long long)st.st_mtime;
+    *mtime = (long long)st.st_mtime;
     return true;
 }
 
@@ -740,13 +741,13 @@ char *state_path(void)
 {
     const char *home = getenv(
 #if defined(_WIN32)
-        "USERPROFILE"
+    "USERPROFILE"
 #else
-        "HOME"
+    "HOME"
 #endif
     );
     if (!home || !*home)
-        home = ".";
+    home = ".";
     return path_join(home, ".si-c-state");
 }
 
@@ -757,7 +758,7 @@ char *state_path(void)
 void state_positions_init(StatePosList *l)
 {
     if (!l)
-        return;
+    return;
     l->items = NULL;
     l->count = 0;
     l->cap = 0;
@@ -767,7 +768,7 @@ void state_positions_free(StatePosList *l)
 {
     size_t i;
     if (!l)
-        return;
+    return;
     for (i = 0; i < l->count; i++) {
         free(l->items[i].root);
         free(l->items[i].file);
@@ -783,12 +784,13 @@ const StatePos *state_position_find(const StatePosList *l, const char *root)
     char *abs;
     size_t i;
     if (!l || !root || !*root)
-        return NULL;
+    return NULL;
     abs = path_abs(root);
     for (i = 0; i < l->count; i++) {
         if (l->items[i].root &&
-            (strcmp(l->items[i].root, abs) == 0 ||
-             strcmp(l->items[i].root, root) == 0)) {
+        (strcmp(l->items[i].root, abs) == 0 ||
+        strcmp(l->items[i].root, root) == 0))
+        {
             free(abs);
             return &l->items[i];
         }
@@ -798,13 +800,13 @@ const StatePos *state_position_find(const StatePosList *l, const char *root)
 }
 
 static bool state_pos_append(StatePosList *l, const char *root,
-                             const char *file, int cursor)
+const char *file, int cursor)
 {
     char *abs;
     if (!l || !root || !*root || !file || !*file)
-        return false;
+    return false;
     if (l->count >= SI_MAX_STATE_POSITIONS)
-        return false;
+    return false;
     abs = path_abs(root);
     if (state_position_find(l, abs)) {
         free(abs);
@@ -822,13 +824,13 @@ static bool state_pos_append(StatePosList *l, const char *root,
 }
 
 void state_position_set(StatePosList *l, const char *root, const char *file,
-                        int cursor)
+int cursor)
 {
     char *abs;
     size_t i;
     char *filecopy;
     if (!l || !root || !*root || !file || !*file)
-        return;
+    return;
     filecopy = xstrdup(file);
     abs = path_abs(root);
     for (i = 0; i < l->count; i++) {
@@ -836,7 +838,7 @@ void state_position_set(StatePosList *l, const char *root, const char *file,
             free(l->items[i].root);
             free(l->items[i].file);
             memmove(&l->items[i], &l->items[i + 1],
-                    (l->count - i - 1) * sizeof(*l->items));
+            (l->count - i - 1) * sizeof(*l->items));
             l->count--;
             break;
         }
@@ -865,29 +867,29 @@ static char *state_escape(const char *s)
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
         if (c == '%')
-            str_puts(&out, "%25");
+        str_puts(&out, "%25");
         else if (c == '\t')
-            str_puts(&out, "%09");
+        str_puts(&out, "%09");
         else if (c == '\r')
-            str_puts(&out, "%0D");
+        str_puts(&out, "%0D");
         else if (c == '\n')
-            str_puts(&out, "%0A");
+        str_puts(&out, "%0A");
         else
-            str_putc(&out, (char)c);
+        str_putc(&out, (char)c);
     }
     if (!out.data)
-        out.data = xstrdup("");
+    out.data = xstrdup("");
     return out.data;
 }
 
 static int state_hex_value(int c)
 {
     if (c >= '0' && c <= '9')
-        return c - '0';
+    return c - '0';
     if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
+    return c - 'a' + 10;
     if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
+    return c - 'A' + 10;
     return -1;
 }
 
@@ -899,7 +901,8 @@ static char *state_unescape(const char *s)
         int hi;
         int lo;
         if (s[0] == '%' && (hi = state_hex_value((unsigned char)s[1])) >= 0 &&
-            (lo = state_hex_value((unsigned char)s[2])) >= 0) {
+        (lo = state_hex_value((unsigned char)s[2])) >= 0)
+        {
             str_putc(&out, (char)((hi << 4) | lo));
             s += 3;
         } else {
@@ -907,12 +910,12 @@ static char *state_unescape(const char *s)
         }
     }
     if (!out.data)
-        out.data = xstrdup("");
+    out.data = xstrdup("");
     return out.data;
 }
 
 bool state_load(char **root, char **file, int *cursor, StrList *recent,
-                StatePosList *positions)
+StatePosList *positions)
 {
     char *path = state_path();
     FILE *f = fopen(path, "rb");
@@ -923,11 +926,11 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent,
     bool ok = false;
 
     if (root)
-        *root = NULL;
+    *root = NULL;
     if (file)
-        *file = NULL;
+    *file = NULL;
     if (cursor)
-        *cursor = 0;
+    *cursor = 0;
     if (!f) {
         free(path);
         return false;
@@ -935,18 +938,21 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent,
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-            line[--n] = '\0';
+        line[--n] = '\0';
         if (strncmp(line, "root=", 5) == 0) {
             free(r);
             r = xstrdup(line + 5);
-        } else if (strncmp(line, "file=", 5) == 0) {
+        } else if (strncmp(line, "file=", 5) == 0)
+        {
             free(fn);
             fn = xstrdup(line + 5);
-        } else if (strncmp(line, "cursor=", 7) == 0) {
+        } else if (strncmp(line, "cursor=", 7) == 0)
+        {
             cur = atoi(line + 7);
             if (cur < 0)
-                cur = 0;
-        } else if (positions && strncmp(line, "pos=", 4) == 0) {
+            cur = 0;
+        } else if (positions && strncmp(line, "pos=", 4) == 0)
+        {
             char *copy = xstrdup(line + 4);
             char *tab1 = strchr(copy, '\t');
             char *tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
@@ -958,34 +964,36 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent,
                 rtext = state_unescape(copy);
                 ftext = state_unescape(tab1 + 1);
                 state_pos_append(positions, rtext, ftext,
-                                 atoi(tab2 + 1));
+                atoi(tab2 + 1));
                 free(rtext);
                 free(ftext);
             }
             free(copy);
-        } else if (recent && strncmp(line, "recent=", 7) == 0) {
+        } else if (recent && strncmp(line, "recent=", 7) == 0)
+        {
             const char *value = line + 7;
             if (*value &&
-                !strlist_contains_n(recent, value, strlen(value))) {
+            !strlist_contains_n(recent, value, strlen(value)))
+            {
                 strlist_push(recent, value);
             }
         }
     }
     fclose(f);
     /*
-     * Older state files only have root=.  Keep that project visible in
-     * the picker while the new recent= history is being populated.
-     */
+    * Older state files only have root=.  Keep that project visible in
+    * the picker while the new recent= history is being populated.
+    */
     if (recent && recent->count == 0 && r && *r)
-        strlist_push(recent, r);
+    strlist_push(recent, r);
     /*
-     * Older state files have no pos= lines.  Turn the legacy last-project
-     * fields into one position record so the first launch after upgrading
-     * still restores the file and cursor.
-     */
+    * Older state files have no pos= lines.  Turn the legacy last-project
+    * fields into one position record so the first launch after upgrading
+    * still restores the file and cursor.
+    */
     if (positions && r && *r && fn && *fn &&
-        !state_position_find(positions, r))
-        state_position_set(positions, r, fn, cur);
+    !state_position_find(positions, r))
+    state_position_set(positions, r, fn, cur);
     if (r && *r) {
         if (root) {
             *root = r;
@@ -996,13 +1004,13 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent,
             fn = NULL;
         }
         if (cursor)
-            *cursor = cur;
+        *cursor = cur;
         ok = true;
     }
     if (recent && recent->count > 0)
-        ok = true;
+    ok = true;
     if (positions && positions->count > 0)
-        ok = true;
+    ok = true;
     free(path);
     free(r);
     free(fn);
@@ -1010,8 +1018,8 @@ bool state_load(char **root, char **file, int *cursor, StrList *recent,
 }
 
 bool state_save(const char *root, const char *file, int cursor,
-                int scroll_line, int scroll_col, const StrList *recent,
-                const StatePosList *positions)
+int scroll_line, int scroll_col, const StrList *recent,
+const StatePosList *positions)
 {
     char *path;
     FILE *f;
@@ -1031,7 +1039,7 @@ bool state_save(const char *root, const char *file, int cursor,
     if (recent) {
         for (i = 0; i < recent->count; i++) {
             if (recent->items[i] && *recent->items[i])
-                fprintf(f, "recent=%s\n", recent->items[i]);
+            fprintf(f, "recent=%s\n", recent->items[i]);
         }
     }
     if (positions) {
@@ -1040,18 +1048,18 @@ bool state_save(const char *root, const char *file, int cursor,
             char *er;
             char *ef;
             if (!p->root || !p->file)
-                continue;
+            continue;
             er = state_escape(p->root);
             ef = state_escape(p->file);
             fprintf(f, "pos=%s\t%s\t%d\n", er, ef,
-                    p->cursor > 0 ? p->cursor : 0);
+            p->cursor > 0 ? p->cursor : 0);
             free(er);
             free(ef);
         }
     }
     ok = fflush(f) == 0;
     if (fclose(f) != 0)
-        ok = false;
+    ok = false;
     free(path);
     return ok;
 }
@@ -1087,26 +1095,27 @@ DirIter *dir_open(const char *path)
 bool dir_next(DirIter *it, DirEntry *ent)
 {
     if (it->done)
-        return false;
+    return false;
     if (it->first) {
         it->first = false;
-    } else if (!FindNextFileA(it->handle, &it->data)) {
+    } else if (!FindNextFileA(it->handle, &it->data))
+    {
         it->done = true;
         return false;
     }
     snprintf(ent->name, sizeof(ent->name), "%s", it->data.cFileName);
     ent->is_dir = (it->data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     ent->is_symlink =
-        (it->data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    (it->data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     return true;
 }
 
 void dir_close(DirIter *it)
 {
     if (!it)
-        return;
+    return;
     if (it->handle != INVALID_HANDLE_VALUE)
-        FindClose(it->handle);
+    FindClose(it->handle);
     free(it);
 }
 #else
@@ -1136,16 +1145,16 @@ bool dir_next(DirIter *it, DirEntry *ent)
     for (;;) {
         de = readdir(it->dir);
         if (!de)
-            return false;
+        return false;
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
+        continue;
         snprintf(ent->name, sizeof(ent->name), "%s", de->d_name);
 #if defined(DT_UNKNOWN)
         if (de->d_type != DT_UNKNOWN) {
             /*
-             * ext4/xfs/btrfs usually fill d_type, so scanning a large
-             * tree does not need one lstat() per directory entry.
-             */
+            * ext4/xfs/btrfs usually fill d_type, so scanning a large
+            * tree does not need one lstat() per directory entry.
+            */
             ent->is_dir = de->d_type == DT_DIR;
             ent->is_symlink = de->d_type == DT_LNK;
         } else
@@ -1167,9 +1176,9 @@ bool dir_next(DirIter *it, DirEntry *ent)
 void dir_close(DirIter *it)
 {
     if (!it)
-        return;
+    return;
     if (it->dir)
-        closedir(it->dir);
+    closedir(it->dir);
     free(it);
 }
 #endif
@@ -1186,7 +1195,7 @@ int utf8_decode(const char *s, size_t len, uint32_t *cp)
     int i;
 
     if (len == 0)
-        return 0;
+    return 0;
     if (p[0] < 0x80) {
         *cp = p[0];
         return 1;
@@ -1194,32 +1203,34 @@ int utf8_decode(const char *s, size_t len, uint32_t *cp)
     if ((p[0] & 0xE0) == 0xC0) {
         n = 2;
         c = p[0] & 0x1F;
-    } else if ((p[0] & 0xF0) == 0xE0) {
+    } else if ((p[0] & 0xF0) == 0xE0)
+    {
         n = 3;
         c = p[0] & 0x0F;
-    } else if ((p[0] & 0xF8) == 0xF0) {
+    } else if ((p[0] & 0xF8) == 0xF0)
+    {
         n = 4;
         c = p[0] & 0x07;
     } else {
         return 0;
     }
     if ((size_t)n > len)
-        return 0;
+    return 0;
     for (i = 1; i < n; i++) {
         if ((p[i] & 0xC0) != 0x80)
-            return 0;
+        return 0;
         c = (c << 6) | (uint32_t)(p[i] & 0x3F);
     }
     if (n == 2 && c < 0x80)
-        return 0;
+    return 0;
     if (n == 3 && c < 0x800)
-        return 0;
+    return 0;
     if (n == 4 && c < 0x10000)
-        return 0;
+    return 0;
     if (c >= 0xD800 && c <= 0xDFFF)
-        return 0;
+    return 0;
     if (c > 0x10FFFF)
-        return 0;
+    return 0;
     *cp = c;
     return n;
 }
@@ -1251,33 +1262,33 @@ int utf8_encode(uint32_t cp, char out[4])
 int utf8_cp_width(uint32_t cp)
 {
     if (cp == 0)
-        return 1;
+    return 1;
     if (cp == '\t')
-        return SI_TAB_WIDTH;
+    return SI_TAB_WIDTH;
     if (cp < 32 || (cp >= 0x7F && cp < 0xA0))
-        return 1;
+    return 1;
     /* Combining marks. */
     if ((cp >= 0x0300 && cp <= 0x036F) ||
-        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-        (cp >= 0x20D0 && cp <= 0x20FF) ||
-        (cp >= 0xFE20 && cp <= 0xFE2F) ||
-        cp == 0x200B || cp == 0x200C || cp == 0x200D ||
-        cp == 0xFEFF)
-        return 0;
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    cp == 0x200B || cp == 0x200C || cp == 0x200D ||
+    cp == 0xFEFF)
+    return 0;
     /* East Asian wide / fullwidth and emoji. */
     if ((cp >= 0x1100 && cp <= 0x115F) ||
-        cp == 0x2329 || cp == 0x232A ||
-        (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
-        (cp >= 0xAC00 && cp <= 0xD7A3) ||
-        (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFE10 && cp <= 0xFE19) ||
-        (cp >= 0xFE30 && cp <= 0xFE6F) ||
-        (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-        (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-        (cp >= 0x20000 && cp <= 0x3FFFD))
-        return 2;
+    cp == 0x2329 || cp == 0x232A ||
+    (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0xFE10 && cp <= 0xFE19) ||
+    (cp >= 0xFE30 && cp <= 0xFE6F) ||
+    (cp >= 0xFF00 && cp <= 0xFF60) ||
+    (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+    (cp >= 0x1F300 && cp <= 0x1FAFF) ||
+    (cp >= 0x20000 && cp <= 0x3FFFD))
+    return 2;
     return 1;
 }
 
@@ -1303,9 +1314,9 @@ size_t utf8_prev(const char *s, size_t pos)
 {
     size_t p;
     if (pos == 0)
-        return 0;
+    return 0;
     p = pos - 1;
     while (p > 0 && (((unsigned char)s[p] & 0xC0) == 0x80) && pos - p < 4)
-        p--;
+    p--;
     return p;
 }

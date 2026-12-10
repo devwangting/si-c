@@ -163,6 +163,257 @@ static void test_syntax(void)
     buf_free(b);
 }
 
+static int syntax_line_word_offset(Buffer *b, int line, const char *word)
+{
+    size_t start = buf_line_start(b, line);
+    size_t end = buf_line_content_end(b, line);
+    size_t wlen = strlen(word);
+    size_t i;
+
+    for (i = start; i + wlen <= end; i++) {
+        if (memcmp(b->data + i, word, wlen) == 0)
+            return (int)(i - start);
+    }
+    return -1;
+}
+
+static bool syntax_line_all_kind(Buffer *b, int line, HlKind kind)
+{
+    HlSpan spans[256];
+    int n = syntax_line_spans(&b->syn, b, line, spans,
+                               (int)SI_ARRAY_LEN(spans));
+    int i;
+
+    if (n <= 0)
+        return false;
+    for (i = 0; i < n; i++) {
+        if (spans[i].kind != kind)
+            return false;
+    }
+    return true;
+}
+
+static bool syntax_word_kind(Buffer *b, int line, const char *word,
+                             HlKind kind)
+{
+    HlSpan spans[256];
+    int off = syntax_line_word_offset(b, line, word);
+    int n;
+    int i;
+
+    if (off < 0)
+        return false;
+    n = syntax_line_spans(&b->syn, b, line, spans,
+                          (int)SI_ARRAY_LEN(spans));
+    for (i = 0; i < n; i++) {
+        if (off >= spans[i].start &&
+            off + (int)strlen(word) <= spans[i].end)
+            return spans[i].kind == kind;
+    }
+    return false;
+}
+
+static void test_syntax_inactive(void)
+{
+    const char *text =
+        "#define ON 1\n"
+        "#ifdef ON\n"
+        "int a;\n"
+        "#else\n"
+        "int b;\n"
+        "#endif\n"
+        "#if 0\n"
+        "int c;\n"
+        "#else\n"
+        "int d;\n"
+        "#endif\n"
+        "#ifdef MISSING\n"
+        "int e;\n"
+        "#elif defined(ON)\n"
+        "int f;\n"
+        "#else\n"
+        "int g;\n"
+        "#endif\n"
+        "#ifndef MISSING2\n"
+        "int h;\n"
+        "#endif\n"
+        "#if defined(MISSING3)\n"
+        "int i;\n"
+        "#endif\n"
+        "#undef ON\n"
+        "#ifdef ON\n"
+        "int j;\n"
+        "#endif\n"
+        "#define VERSION 2\n"
+        "#if VERSION >= 2\n"
+        "int v2;\n"
+        "#else\n"
+        "int v1;\n"
+        "#endif\n"
+        "#if 0\n"
+        "#define HIDDEN 1\n"
+        "#endif\n"
+        "#ifdef HIDDEN\n"
+        "int hidden;\n"
+        "#endif\n"
+        "/* #if 0 */\n"
+        "int visible;\n"
+        "\"#if 0\"\n"
+        "// note\n";
+    Buffer *b = buf_create("inactive.c", text, strlen(text));
+    StrList macros;
+
+    strlist_init(&macros);
+
+    check(syntax_word_kind(b, 1, "ON", HL_PREPROC),
+          "defined macro name in ifdef keeps preproc color");
+    check(!syntax_line_all_kind(b, 2, HL_INACTIVE),
+          "active ifdef branch is not gray");
+    check(syntax_line_all_kind(b, 4, HL_INACTIVE),
+          "ifdef else branch is gray");
+    check(!syntax_line_all_kind(b, 5, HL_INACTIVE),
+          "endif after an inactive branch keeps preprocessor color");
+    check(syntax_line_all_kind(b, 7, HL_INACTIVE),
+          "if 0 body is gray");
+    check(!syntax_line_all_kind(b, 8, HL_INACTIVE),
+          "else directive after an inactive branch keeps preprocessor color");
+    check(!syntax_line_all_kind(b, 9, HL_INACTIVE),
+          "if 0 else branch is active");
+    check(!syntax_line_all_kind(b, 10, HL_INACTIVE),
+          "endif after an active branch keeps preprocessor color");
+    check(syntax_word_kind(b, 11, "MISSING", HL_INACTIVE),
+          "undefined macro name in ifdef is gray");
+    check(syntax_line_all_kind(b, 12, HL_INACTIVE),
+          "undefined ifdef branch is gray");
+    check(!syntax_line_all_kind(b, 14, HL_INACTIVE),
+          "elif branch after undefined ifdef is active");
+    check(syntax_line_all_kind(b, 16, HL_INACTIVE),
+          "final else after taken elif is gray");
+    check(!syntax_line_all_kind(b, 17, HL_INACTIVE),
+          "endif after an inactive branch keeps preprocessor color");
+    check(syntax_word_kind(b, 18, "MISSING2", HL_INACTIVE),
+          "undefined ifndef macro name is gray");
+    check(!syntax_line_all_kind(b, 19, HL_INACTIVE),
+          "undefined ifndef branch is active");
+    check(syntax_word_kind(b, 21, "MISSING3", HL_INACTIVE),
+          "undefined macro inside defined() is gray");
+    check(syntax_line_all_kind(b, 22, HL_INACTIVE),
+          "defined(undefined) body is gray");
+    check(syntax_word_kind(b, 25, "ON", HL_INACTIVE),
+          "macro name is gray after undef");
+    check(syntax_line_all_kind(b, 26, HL_INACTIVE),
+          "branch after undef is gray");
+    check(!syntax_line_all_kind(b, 30, HL_INACTIVE),
+          "numeric define comparison enables branch");
+    check(syntax_line_all_kind(b, 32, HL_INACTIVE),
+          "numeric define comparison disables else branch");
+    check(syntax_line_all_kind(b, 38, HL_INACTIVE),
+          "define inside an inactive branch is hidden from later ifdef");
+    check(syntax_line_all_kind(b, 40, HL_COMMENT),
+          "block comment keeps its comment color");
+    check(!syntax_line_all_kind(b, 41, HL_INACTIVE),
+          "comment that looks like a directive does not gray code");
+    check(syntax_line_all_kind(b, 42, HL_STRING),
+          "string that looks like a directive does not gray code");
+    check(syntax_line_all_kind(b, 43, HL_COMMENT),
+          "line comment keeps its comment color");
+
+    /* The small preprocessor evaluator follows C operator precedence. */
+    {
+        const char *etext =
+            "#if (1 + 2 * 3) == 7 && !0\n"
+            "int math_on;\n"
+            "#else\n"
+            "int math_off;\n"
+            "#endif\n"
+            "#if 1 << 2 == 4\n"
+            "int shift_on;\n"
+            "#endif\n"
+            "#define OFF 0\n"
+            "#if OFF\n"
+            "int off_on;\n"
+            "#else\n"
+            "int off_off;\n"
+            "#endif\n";
+        Buffer *eb = buf_create("expr.c", etext, strlen(etext));
+
+        check(!syntax_line_all_kind(eb, 1, HL_INACTIVE),
+              "parenthesized arithmetic expression is active");
+        check(syntax_line_all_kind(eb, 3, HL_INACTIVE),
+              "false arithmetic else branch is gray");
+        check(!syntax_line_all_kind(eb, 6, HL_INACTIVE),
+              "shift and comparison precedence is correct");
+        check(syntax_line_all_kind(eb, 10, HL_INACTIVE),
+              "numeric zero macro disables #if branch");
+        check(!syntax_line_all_kind(eb, 12, HL_INACTIVE),
+              "numeric zero macro enables #else branch");
+        buf_free(eb);
+    }
+
+    /* Nested conditionals inherit the outer inactive state. */
+    {
+        const char *ntext =
+            "#if 0\n"
+            "#if 1\n"
+            "int nested_in;\n"
+            "#else\n"
+            "int nested_else;\n"
+            "#endif\n"
+            "#endif\n"
+            "#ifndef ON\n"
+            "int ifndef_on;\n"
+            "#else\n"
+            "int ifndef_else;\n"
+            "#endif\n";
+        Buffer *nb = buf_create("nested.c", ntext, strlen(ntext));
+
+        check(!syntax_line_all_kind(nb, 1, HL_INACTIVE),
+              "nested if directive keeps preprocessor color");
+        check(syntax_line_all_kind(nb, 2, HL_INACTIVE),
+              "nested if body inherits inactive state");
+        check(!syntax_line_all_kind(nb, 3, HL_INACTIVE),
+              "nested else directive keeps preprocessor color");
+        check(syntax_line_all_kind(nb, 4, HL_INACTIVE),
+              "nested else body inherits inactive state");
+        check(!syntax_line_all_kind(nb, 5, HL_INACTIVE),
+              "nested endif keeps preprocessor color");
+        check(!syntax_line_all_kind(nb, 6, HL_INACTIVE),
+              "outer endif keeps preprocessor color");
+        check(!syntax_line_all_kind(nb, 8, HL_INACTIVE),
+              "ifndef of an undefined macro is active");
+        check(syntax_line_all_kind(nb, 10, HL_INACTIVE),
+              "else of an active ifndef is gray");
+        buf_free(nb);
+    }
+
+    /* Project-index macros are merged into the conditional evaluation. */
+    {
+        const char *ptext =
+            "#ifdef PROJECT_ONLY\n"
+            "int project_on;\n"
+            "#else\n"
+            "int project_off;\n"
+            "#endif\n";
+        Buffer *pb = buf_create("project_macros.c", ptext, strlen(ptext));
+
+        check(syntax_line_all_kind(pb, 1, HL_INACTIVE),
+              "project macro absent starts inactive");
+        strlist_push(&macros, "PROJECT_ONLY");
+        syntax_set_project_macros(&macros);
+        check(!syntax_line_all_kind(pb, 1, HL_INACTIVE),
+              "project macro change activates branch");
+        check(syntax_line_all_kind(pb, 3, HL_INACTIVE),
+              "project macro change deactivates else branch");
+        syntax_set_project_macros(NULL);
+        check(syntax_line_all_kind(pb, 1, HL_INACTIVE),
+              "clearing project macros deactivates branch again");
+        buf_free(pb);
+    }
+
+    strlist_free(&macros);
+    buf_free(b);
+}
+
 static void test_project(const char *root)
 {
     Project p;
@@ -978,6 +1229,475 @@ static bool command_has_arg(const CompileCommand *cmd, const char *arg)
     return false;
 }
 
+static void test_folds(void)
+{
+    {
+        const char *src =
+            "int main(void)\n"
+            "{\n"
+            "    if (x) {\n"
+            "        a();\n"
+            "    }\n"
+            "    for (;;) {\n"
+            "        b();\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        Buffer *b = buf_create("folds.c", src, strlen(src));
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(b->nfolds >= 3, "folds: function and control blocks found");
+        check(buffer_fold_range(b, 2, NULL, NULL, &folded) && !folded,
+              "folds: if line is foldable and open");
+        check(buffer_line_visible(b, 3),
+              "folds: if body visible before folding");
+        check(buffer_fold_toggle(b, 2), "folds: if toggle succeeds");
+        check(buffer_fold_range(b, 2, NULL, NULL, &folded) && folded,
+              "folds: if marker becomes closed");
+        check(!buffer_line_visible(b, 3) && !buffer_line_visible(b, 4),
+              "folds: if body and closing brace hidden");
+        check(buffer_line_visible(b, 2) && buffer_line_visible(b, 5),
+              "folds: header and following block stay visible");
+        check(buffer_next_visible_line(b, 3) == 5,
+              "folds: next visible line skips the folded range");
+        check(buffer_prev_visible_line(b, 3) == 2,
+              "folds: previous visible line skips backwards");
+        check(buffer_visible_index(b, 2) == 2,
+              "folds: visible index before the fold");
+        check(buffer_visible_index(b, 5) == 3,
+              "folds: visible index after the fold");
+        check(buffer_visible_line_at(b, 0, 3) == 5,
+              "folds: row mapping skips hidden lines");
+        check(buffer_visible_line_before(b, 5, 1) == 2,
+              "folds: reverse row mapping skips hidden lines");
+        check(buffer_fold_toggle(b, 2), "folds: if unfold succeeds");
+        check(buffer_line_visible(b, 3),
+              "folds: if body visible after unfolding");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int outer(void)\n"
+            "{\n"
+            "#ifdef BRANCH_A\n"
+            "    if (a) {\n"
+            "#else\n"
+            "    if (b) {\n"
+            "#endif\n"
+            "        body();\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        Buffer *b = buf_create("cond.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 0, &start, &end, &folded) &&
+                  start == 0 && end == 10,
+              "folds: enclosing function keeps the real closing brace");
+        check(buffer_fold_range(b, 3, &start, &end, &folded) && end == 8,
+              "folds: #if alternative ends at the shared brace");
+        check(buffer_fold_range(b, 5, &start, &end, &folded) && end == 8,
+              "folds: #else alternative ends at the shared brace");
+        check(buffer_fold_range(b, 2, &start, &end, &folded) &&
+                  start == 2 && end == 6,
+              "folds: #if region spans to #endif");
+        check(buffer_fold_toggle(b, 5), "folds: collapse #else alternative");
+        check(!buffer_line_visible(b, 6) && !buffer_line_visible(b, 7) &&
+                  !buffer_line_visible(b, 8),
+              "folds: #else body, #endif, and shared close hidden");
+        check(buffer_line_visible(b, 5) && buffer_line_visible(b, 9),
+              "folds: #else header and following code stay visible");
+        check(buffer_fold_toggle(b, 5), "folds: unfold #else alternative");
+        check(buffer_fold_toggle(b, 2), "folds: collapse #if region");
+        check(!buffer_line_visible(b, 3) && !buffer_line_visible(b, 6),
+              "folds: #if region hides all branches");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "#ifdef __cplusplus\n"
+            "extern \"C\" {\n"
+            "#endif\n"
+            "int x;\n"
+            "#ifdef __cplusplus\n"
+            "}\n"
+            "#endif\n";
+        Buffer *b = buf_create("extern.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 1, &start, &end, &folded) &&
+                  start == 1 && end == 5,
+              "folds: extern C brace spans conditional blocks");
+        check(buffer_fold_range(b, 0, &start, &end, &folded) &&
+                  start == 0 && end == 2,
+              "folds: first #if region is foldable");
+        check(buffer_fold_range(b, 4, &start, &end, &folded) &&
+                  start == 4 && end == 6,
+              "folds: second #if region is foldable");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "#define WRAP() do { \\\n"
+            "    x(); \\\n"
+            "} while (0)\n"
+            "int f(void)\n"
+            "{\n"
+            "    const char *s = \"{\";\n"
+            "    /* } */\n"
+            "    return 0;\n"
+            "}\n";
+        Buffer *b = buf_create("macro.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(b->nfolds == 1,
+              "folds: braces in macros, comments, and strings are ignored");
+        check(buffer_fold_range(b, 3, &start, &end, &folded) &&
+                  start == 3 && end == 8,
+              "folds: only the real function block remains");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (a &&\n"
+            "        b)\n"
+            "    {\n"
+            "        c();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("multiline.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 2, &start, &end, &folded) &&
+                  start == 2 && end == 6,
+              "folds: multi-line control header uses the if line");
+        check(!buffer_fold_range(b, 4, &start, &end, &folded),
+              "folds: brace line does not own a separate marker");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (a) {\n"
+            "        x();\n"
+            "    } else if (b) {\n"
+            "        y();\n"
+            "    } else {\n"
+            "        z();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("chain.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        int chain_start = -1;
+        int chain_end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_containing(b, 3, &start, &end, &folded) &&
+                  start == 2 && end == 4,
+              "chain: cursor inside the first if branch");
+        check(buffer_fold_chain(b, 3, &chain_start, &chain_end) &&
+                  chain_start == 2 && chain_end == 8,
+              "chain: full if/else scope starts at if and ends at last else");
+        check(buffer_fold_chain(b, 5, &chain_start, &chain_end) &&
+                  chain_start == 2 && chain_end == 8,
+              "chain: else-if branch sees the same full scope");
+        check(buffer_fold_chain(b, 7, &chain_start, &chain_end) &&
+                  chain_start == 2 && chain_end == 8,
+              "chain: else branch sees the same full scope");
+        check(!buffer_fold_chain(b, 9, &chain_start, &chain_end),
+              "chain: function close has no if scope");
+        {
+            BufMatch im;
+
+            check(buf_find(b, "if (a)", 0, true, false, &im),
+                  "chain: find if keyword for edit");
+            buf_delete_range(b, im.pos, 2);
+            buf_insert_at(b, im.pos, "while", 5);
+            buffer_folds_ensure(b);
+            check(!buffer_fold_chain(b, 3, &chain_start, &chain_end),
+                  "chain: editing if keyword drops stale chain");
+        }
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (a)\n"
+            "    {\n"
+            "        x();\n"
+            "    }\n"
+            "    else if (b)\n"
+            "    {\n"
+            "        y();\n"
+            "    }\n"
+            "    else\n"
+            "    {\n"
+            "        z();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("chain-ansi.c", src, strlen(src));
+        int chain_start = -1;
+        int chain_end = -1;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_chain(b, 4, &chain_start, &chain_end) &&
+                  chain_start == 2 && chain_end == 13,
+              "chain: ANSI-style else keeps the full scope");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int main(void)\n"
+            "{\n"
+            "    if (x) {\n"
+            "        a();\n"
+            "    }\n"
+            "    for (;;) {\n"
+            "        b();\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        Buffer *b = buf_create("guide.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_containing(b, 3, &start, &end, &folded) &&
+                  start == 2 && end == 4,
+              "guide: body line selects the enclosing if block");
+        check(buffer_fold_containing(b, 2, &start, &end, &folded) &&
+                  start == 2 && end == 4,
+              "guide: if line selects its own block");
+        check(buffer_fold_containing(b, 6, &start, &end, &folded) &&
+                  start == 5 && end == 7,
+              "guide: innermost block wins");
+        check(buffer_fold_containing(b, 8, &start, &end, &folded) &&
+                  start == 0 && end == 9,
+              "guide: falls back to the enclosing function");
+        check(!buffer_fold_containing(b, 99, &start, &end, &folded),
+              "guide: line outside all blocks has no guide");
+        check(!buffer_fold_chain(b, 3, &start, &end),
+              "chain: plain if without else has no outer chain");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (a) {\n"
+            "        x();\n"
+            "    } else if (b) {\n"
+            "        y();\n"
+            "    } else {\n"
+            "        z();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("chain-guide.c", src, strlen(src));
+        FoldGuide guides[8];
+        size_t n;
+
+        buffer_folds_ensure(b);
+        n = buffer_fold_guides(b, 2, guides, SI_ARRAY_LEN(guides));
+        check(n == 2 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].col == 3 &&
+                  guides[1].kind == FOLD_GUIDE_TOP,
+              "chain guide: full if scope starts at the first if");
+        n = buffer_fold_guides(b, 4, guides, SI_ARRAY_LEN(guides));
+        check(n == 2 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].col == 3 &&
+                  guides[1].kind == FOLD_GUIDE_VERTICAL,
+              "chain guide: else-if line continues the full scope");
+        n = buffer_fold_guides(b, 8, guides, SI_ARRAY_LEN(guides));
+        check(n == 2 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].col == 3 &&
+                  guides[1].kind == FOLD_GUIDE_BOTTOM,
+              "chain guide: full if scope ends at the last else close");
+        n = buffer_fold_guides(b, 9, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_BOTTOM,
+              "chain guide: function closes after the if chain");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    for (;;) {\n"
+            "        if (x) {\n"
+            "            while (y) {\n"
+            "                work();\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("guides.c", src, strlen(src));
+        FoldGuide guides[8];
+        size_t n;
+
+        buffer_folds_ensure(b);
+        n = buffer_fold_guides(b, 5, guides, SI_ARRAY_LEN(guides));
+        check(n == 4 && guides[0].col == -1 && guides[1].col == 3 &&
+                  guides[2].col == 7 && guides[3].col == 11 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[2].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[3].kind == FOLD_GUIDE_VERTICAL,
+              "guides: function/for/if/while scopes all visible");
+        n = buffer_fold_guides(b, 4, guides, SI_ARRAY_LEN(guides));
+        check(n == 4 && guides[0].col == -1 && guides[1].col == 3 &&
+                  guides[2].col == 7 && guides[3].col == 11 &&
+                  guides[3].kind == FOLD_GUIDE_TOP,
+              "guides: while top corner sits on its header line");
+        n = buffer_fold_guides(b, 6, guides, SI_ARRAY_LEN(guides));
+        check(n == 4 && guides[0].col == -1 && guides[1].col == 3 &&
+                  guides[2].col == 7 && guides[3].col == 11 &&
+                  guides[3].kind == FOLD_GUIDE_BOTTOM,
+              "guides: while bottom corner pairs with its top");
+        n = buffer_fold_guides(b, 3, guides, SI_ARRAY_LEN(guides));
+        check(n == 3 && guides[0].col == -1 && guides[1].col == 3 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[2].col == 7 &&
+                  guides[2].kind == FOLD_GUIDE_TOP,
+              "guides: if top corner sits on its header line");
+        n = buffer_fold_guides(b, 2, guides, SI_ARRAY_LEN(guides));
+        check(n == 2 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].col == 3 &&
+                  guides[1].kind == FOLD_GUIDE_TOP,
+              "guides: function spans its header and for scope starts");
+        n = buffer_fold_guides(b, 8, guides, SI_ARRAY_LEN(guides));
+        check(n == 2 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL &&
+                  guides[1].col == 3 &&
+                  guides[1].kind == FOLD_GUIDE_BOTTOM,
+              "guides: for closes before the function's final brace");
+        n = buffer_fold_guides(b, 0, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_TOP,
+              "guides: function top corner sits on its header line");
+        n = buffer_fold_guides(b, 1, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL,
+              "guides: function vertical line runs through its opening brace");
+        n = buffer_fold_guides(b, 9, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_BOTTOM,
+              "guides: function bottom corner sits on its closing brace");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "#if A\n"
+            "    if (a) {\n"
+            "#elif B\n"
+            "    if (b) {\n"
+            "#else\n"
+            "    if (c) {\n"
+            "#endif\n"
+            "        body();\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        Buffer *b = buf_create("elif.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 3, &start, &end, &folded) && end == 10,
+              "folds: #if branch shares the closing brace");
+        check(buffer_fold_range(b, 5, &start, &end, &folded) && end == 10,
+              "folds: #elif branch shares the closing brace");
+        check(buffer_fold_range(b, 7, &start, &end, &folded) && end == 10,
+              "folds: #else branch shares the closing brace");
+        check(buffer_fold_range(b, 2, &start, &end, &folded) &&
+                  start == 2 && end == 8,
+              "folds: #elif region spans to #endif");
+        check(buffer_fold_range(b, 0, &start, &end, &folded) && end == 12,
+              "folds: enclosing function is not consumed by branches");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (x) {\n"
+            "        a();\n"
+            "    } else {\n"
+            "        b();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("else.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_toggle(b, 2), "folds: collapse if with else");
+        check(!buffer_line_visible(b, 3),
+              "folds: if body hidden");
+        check(buffer_line_visible(b, 4),
+              "folds: } else line stays visible");
+        check(buffer_fold_range(b, 4, &start, &end, &folded) && end == 6,
+              "folds: else block remains foldable");
+        check(buffer_fold_toggle(b, 4), "folds: collapse else block");
+        check(!buffer_line_visible(b, 5),
+              "folds: else body hidden");
+        check(buffer_line_visible(b, 7),
+              "folds: following code stays visible");
+        buf_free(b);
+    }
+    {
+        const char *src =
+            "int f(void)\n"
+            "{\n"
+            "    if (x) {\n"
+            "        a();\n"
+            "    }\n"
+            "}\n";
+        Buffer *b = buf_create("edit.c", src, strlen(src));
+        bool folded = false;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_toggle(b, 2), "folds: collapse before editing");
+        buf_insert_at(b, 0, " ", 1);
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 2, NULL, NULL, &folded) && folded,
+              "folds: plain edit keeps the folded state");
+        buf_insert_at(b, 0, "\n", 1);
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 3, NULL, NULL, &folded) && !folded,
+              "folds: line-changing edit reopens blocks safely");
+        buf_free(b);
+    }
+}
+
 static void test_compile_helpers(void)
 {
     char *sh;
@@ -1186,8 +1906,10 @@ int main(int argc, char **argv)
     test_buffer();
     test_names();
     test_syntax();
+    test_syntax_inactive();
     test_syntax_lists();
     test_type_keys();
+    test_folds();
     test_compile_helpers();
     test_compile_plan();
     test_compile_sanitize();

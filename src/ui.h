@@ -4,6 +4,6 @@
 #include "si.h"
 
 int ui_run(const char *root, const char *initial_file, const char *theme,
-           int initial_cursor);
+int initial_cursor);
 
 #endif /* SI_UI_H */

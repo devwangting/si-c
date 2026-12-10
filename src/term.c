@@ -157,10 +157,11 @@ static int csi_key(const char *seq, int len, KeyEvent *ev)
         return 0;
     {
         int mod = np > 1 ? params[1] : 1;
+        int bits = mod > 0 ? mod - 1 : 0;
         int p0 = np > 0 ? params[0] : 0;
-        bool ctrl = (mod == 5 || mod == 6);
-        bool alt = (mod == 3 || mod == 4);
-        bool shift = (mod == 2 || mod == 4 || mod == 6);
+        bool ctrl = (bits & 4) != 0;
+        bool alt = (bits & 2) != 0;
+        bool shift = (bits & 1) != 0;
 
         if (final == 'A' || final == 'B' || final == 'C' || final == 'D') {
             int base = final == 'A' ? KEY_UP
@@ -195,6 +196,12 @@ static int csi_key(const char *seq, int len, KeyEvent *ev)
             ev->code = KEY_SHIFT_TAB;
             return 1;
         }
+        if (final == 'u') {
+            /* Kitty/CSI-u encoding, e.g. "102;7u" for Ctrl+Alt+F. */
+            if ((p0 == 'f' || p0 == 'F') && ctrl && alt)
+                ev->code = KEY_CTRL_ALT_F;
+            return ev->code ? 1 : 0;
+        }
         if (final == 'P' || final == 'Q' || final == 'R' || final == 'S') {
             int n = final == 'P' ? 1 : final == 'Q' ? 2 : final == 'R' ? 3 : 4;
             if (ctrl && (n == 3 || n == 4))
@@ -205,6 +212,13 @@ static int csi_key(const char *seq, int len, KeyEvent *ev)
         }
         if (final == '~') {
             int n = p0;
+            if (n == 27) {
+                /* xterm modifyOtherKeys: "27;7;102~" = Ctrl+Alt+F. */
+                int cp = np > 2 ? params[2] : 0;
+                if ((cp == 'f' || cp == 'F') && ctrl && alt)
+                    ev->code = KEY_CTRL_ALT_F;
+                return ev->code ? 1 : 0;
+            }
             if (n == 1 || n == 7) {
                 ev->code = ctrl ? KEY_CTRL_HOME : KEY_HOME;
                 return 1;
@@ -343,6 +357,11 @@ int term_decode_sequence(const char *seq, int len, KeyEvent *ev)
     memset(ev, 0, sizeof(*ev));
     if (len <= 0)
         return 0;
+    if (len == 1 && seq[0] == 6) {
+        /* ESC followed by Ctrl+F: terminals send Alt+Ctrl+F this way. */
+        ev->code = KEY_CTRL_ALT_F;
+        return 1;
+    }
     if (seq[0] == '<')
         return mouse_key(seq, len, ev);
 #if defined(__APPLE__)
@@ -564,7 +583,10 @@ int term_read_key(KeyEvent *ev)
         return 1;
     }
     if (c < 32) {
-        ev->code = c;
+        if (c == 6 && (GetAsyncKeyState(VK_MENU) & 0x8000))
+            ev->code = KEY_CTRL_ALT_F;
+        else
+            ev->code = c;
         return 1;
     }
     if (c < 128) {
@@ -808,6 +830,10 @@ int term_read_key(KeyEvent *ev)
             ev->code = KEY_ALT_CHAR;
             ev->text[0] = (char)c2;
             ev->len = 1;
+            return 1;
+        }
+        if (c2 == 6) { /* ESC + Ctrl+F = Ctrl+Alt+F */
+            ev->code = KEY_CTRL_ALT_F;
             return 1;
         }
         ev->code = KEY_ESC;
