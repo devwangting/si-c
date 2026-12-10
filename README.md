@@ -79,8 +79,9 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   indentation, so the top corner is visible on the `for`/`if`/`while` line and the
   bottom corner on its closing line. Top-level scopes use the gap immediately left
   of the first code column, so a function's bracket starts on its declaration line
-  and ends on its final `}`. Deeply nested code therefore shows every scope level
-  and both range boundaries at once. Braces in comments, strings, and `#define`
+  and ends on its final `}`; a wrapped function signature still starts on its first
+  declaration line. Deeply nested code therefore shows every scope level and both
+  range boundaries at once. Braces in comments, strings, and `#define`
   macro bodies are ignored; `#if/#else` branches are matched independently, so
   alternative declarations sharing one closing brace do not corrupt surrounding folds.
 - **Code formatting**: `F6`, built-in `astyle --style=ansi`-style formatting that preserves
@@ -558,7 +559,7 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 505 checks, 0 failures
+test_core: 509 checks, 0 failures
 test_keys:  35 checks, 0 failures
 ui_smoke:  515 checks, 0 failures
 ```

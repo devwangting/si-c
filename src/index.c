@@ -1689,9 +1689,33 @@ static int fold_control_line(const Parser *ps, int close_index)
 }
 
 /*
+ * Walk back to the first token of the statement or declaration that owns
+ * the opening brace.  A wrapped function signature may put the declaration
+ * start several lines above the closing ")"; its scope guide should still
+ * begin on the first declaration line.
+ */
+static int fold_statement_start_line(const Parser *ps, int tok_index)
+{
+    int i;
+
+    for (i = tok_index - 1; i >= 0; i--) {
+        if (ps->t[i].kind == TK_PREPROC)
+            break;
+        if (ps->t[i].kind == TK_PUNCT) {
+            char c = ps->src[ps->t[i].start];
+            if (c == ';' || c == '{' || c == '}')
+                break;
+        }
+    }
+    if (i + 1 < tok_index)
+        return ps->t[i + 1].line - 1;
+    return ps->t[tok_index].line - 1;
+}
+
+/*
  * The marker belongs to the statement/declaration line, not necessarily to
  * the line that carries the opening brace.  ANSI-style code puts "{" on its
- * own line; in that case use the previous significant token's line.
+ * own line; in that case use the start of the enclosing statement.
  */
 static int fold_header_line(const Parser *ps, int tok_index)
 {
@@ -1722,7 +1746,7 @@ static int fold_header_line(const Parser *ps, int tok_index)
                 if (ctl >= 0)
                     return ctl;
             }
-            return prev->line - 1;
+            return fold_statement_start_line(ps, tok_index);
         }
     }
     return line;

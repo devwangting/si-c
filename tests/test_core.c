@@ -1611,6 +1611,41 @@ static void test_folds(void)
     }
     {
         const char *src =
+            "static int parse_args(int argc, char **argv,\n"
+            "                      RunMode *mode, const char **path)\n"
+            "{\n"
+            "    (void)argc;\n"
+            "    (void)argv;\n"
+            "    (void)mode;\n"
+            "    (void)path;\n"
+            "}\n";
+        Buffer *b = buf_create("wrapped.c", src, strlen(src));
+        int start = -1;
+        int end = -1;
+        bool folded = false;
+        FoldGuide guides[8];
+        size_t n;
+
+        buffer_folds_ensure(b);
+        check(buffer_fold_range(b, 0, &start, &end, &folded) &&
+                  start == 0 && end == 7,
+              "guides: wrapped function starts on its declaration line");
+        n = buffer_fold_guides(b, 0, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_TOP,
+              "guides: wrapped function top corner is on its header line");
+        n = buffer_fold_guides(b, 3, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_VERTICAL,
+              "guides: wrapped function body keeps the vertical line");
+        n = buffer_fold_guides(b, 7, guides, SI_ARRAY_LEN(guides));
+        check(n == 1 && guides[0].col == -1 &&
+                  guides[0].kind == FOLD_GUIDE_BOTTOM,
+              "guides: wrapped function bottom corner is on its closing brace");
+        buf_free(b);
+    }
+    {
+        const char *src =
             "int f(void)\n"
             "{\n"
             "#if A\n"
