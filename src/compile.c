@@ -11,6 +11,7 @@
 #define read _read
 #define close _close
 #else
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
