@@ -522,6 +522,55 @@ static void test_syntax_build_macros(void)
     buf_free(b);
 }
 
+#ifndef _WIN32
+static void test_project_file_order(void)
+{
+    char tmpl[] = "/tmp/si-order-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    const char *names[] = {"b.c", "A.c", "a.c", "C.c"};
+    char *paths[4];
+    Project p;
+    char *err = NULL;
+    size_t i;
+    bool ok = dir != NULL;
+
+    check(dir != NULL, "file order: temp project");
+    if (!dir)
+        return;
+    for (i = 0; i < SI_ARRAY_LEN(names); i++) {
+        paths[i] = path_join(dir, names[i]);
+        if (!file_write_atomic(paths[i], "\n", 1, &err)) {
+            check(false, "file order: write source");
+            ok = false;
+        }
+        free(err);
+        err = NULL;
+    }
+    if (ok && project_load(&p, dir, NULL, NULL, &err)) {
+        check(p.file_count == 4, "file order: four files indexed");
+        if (p.file_count == 4) {
+            check(strcmp(p.files[0].rel, "A.c") == 0,
+                  "file order: uppercase A sorts first");
+            check(strcmp(p.files[1].rel, "a.c") == 0,
+                  "file order: lowercase a follows A");
+            check(strcmp(p.files[2].rel, "b.c") == 0,
+                  "file order: b follows a");
+            check(strcmp(p.files[3].rel, "C.c") == 0,
+                  "file order: C sorts after b");
+        }
+        project_free(&p);
+    } else {
+        check(false, "file order: project loads");
+    }
+    free(err);
+    for (i = 0; i < SI_ARRAY_LEN(names); i++) {
+        remove(paths[i]);
+        free(paths[i]);
+    }
+    rmdir(dir);
+}
+#endif
+
 static void test_project(const char *root)
 {
     Project p;
@@ -2212,6 +2261,7 @@ int main(int argc, char **argv)
     test_state();
     test_compile_makefile_detection();
     test_compile_process();
+    test_project_file_order();
 #endif
     test_project(root);
     printf("%d checks, %d failures\n", checks, failures);

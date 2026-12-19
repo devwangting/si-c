@@ -3580,7 +3580,10 @@ static int cmp_project_file(const void *a, const void *b)
 {
     const ProjectFile *fa = a;
     const ProjectFile *fb = b;
-    return strcmp(fa->rel, fb->rel);
+    int c = str_icmp(fa->rel, fb->rel);
+
+    /* Keep the order deterministic for names that differ only by case. */
+    return c ? c : strcmp(fa->rel, fb->rel);
 }
 
 static int cmp_symbol(const void *a, const void *b)
@@ -3762,7 +3765,7 @@ void project_free(Project *p)
 /* ------------------------------------------------------------------ */
 
 #define SI_CACHE_MAGIC "SICACH2\0"
-#define SI_CACHE_VERSION 5u
+#define SI_CACHE_VERSION 6u
 
 static bool cache_write(FILE *f, const void *data, size_t len)
 {

@@ -576,7 +576,7 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 546 checks, 0 failures
+test_core: 552 checks, 0 failures
 test_keys:  35 checks, 0 failures
 ui_smoke:  519 checks, 0 failures
 ```
