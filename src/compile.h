@@ -41,6 +41,9 @@ bool compile_has_makefile(const char *root);
 
 bool compile_plan_make(const char *root, const char *make_program,
 CompilePlan *plan, char **err);
+bool compile_plan_make_ex(const char *root, const char *make_program,
+bool trace, CompilePlan *plan, char **err);
+bool compile_make_supports_trace(const char *make_program);
 bool compile_plan_direct(const char *root, const char *const *rels,
 size_t count, const char *cc, const char *cxx,
 CompilePlan *plan, char **err);
@@ -60,5 +63,12 @@ void compile_process_close(CompileProcess *p);
 /* Append compiler output after removing ANSI escapes, carriage-return
 * rewrites, and control bytes; tabs expand to 4-column stops. */
 void compile_sanitize_append(Str *out, const char *data, size_t len);
+
+/*
+ * Collect -D/-U macros from real compiler command lines.  Conflicting
+ * definitions are reported in unknowns instead of being guessed.
+ */
+void compile_parse_macros(const char *log, StrList *defines, StrList *undefs,
+                          StrList *unknowns);
 
 #endif /* SI_COMPILE_H */

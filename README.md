@@ -95,10 +95,12 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   Quit (`Ctrl+Q`) remains in the **Help** menu.
 - **Variable highlighting**: `F8` highlights all occurrences of the current variable in the
   visible area and the CODE panel.
-- **Inactive code dimming**: comments and inactive preprocessor branches (`#if 0`,
-  `#ifdef` of undefined macros, unused `#else` branches) are drawn in gray.
-  Preprocessor directive lines themselves (`#if`, `#else`, `#endif`, ...) keep
-  their normal syntax color.
+- **Inactive code dimming**: comments and definitely inactive preprocessor branches
+  (`#if 0`, `#ifdef` of macros explicitly undefined in the file, unused `#else`
+  branches) are drawn in gray. After an in-editor build, `-D` / `-U` macros from the
+  actual compiler commands are also used, so build-defined switches such as `USB`
+  select the correct branch. Preprocessor directive lines themselves (`#if`,
+  `#else`, `#endif`, ...) keep their normal syntax color.
 - **tmux-style flat UI**: black work areas, thin `│`/`─` pane borders, green/black focused
   pane titles and status bar, yellow find/message highlights, and flat `[ _ ] [ □ ] [ × ]`
   window controls. No bevels or drop shadows.
@@ -136,8 +138,9 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 Panes are separated by tmux-style thin `│`/`─` borders. The focused pane's title and the
 separators around it are green; the bottom status bar is green with black text. The
 top-right window controls are flat `[ _ ] [ □ ] [ × ]` text buttons.
-The PROJECT FILES pane uses two columns: the file name on the left and its directory
-path (relative to the project root, with a trailing `/`) on the right.
+The PROJECT FILES pane uses two columns: the directory path (relative to the project
+root, with a trailing `/`) on the left, sorted alphabetically, and the file name on
+the right.
 All four splitters can be dragged with the mouse: left column/editor, editor/right column,
 editor/CODE, and file list/CALL FLOW. Hovering over a splitter shows `↔` / `↕` handles and
 the current ratio.
@@ -435,13 +438,23 @@ and `Press Alt/Option+R to build call/variable tables`; it does not rebuild sile
 - Keywords, user types, functions, strings, numbers, and macros/preprocessor lines are
   colored separately.
 - Comments (`//` and `/* ... */`) are dim gray.
-- Inactive preprocessor branches are grayed, including `#if 0`, `#ifdef` of an
-  undefined macro, and the unused side of `#else` / `#elif`. Only ordinary code
-  lines inside the inactive branch are gray; preprocessor directive lines
-  (`#if`, `#else`, `#endif`, `#include`, ...) keep their normal color. Undefined
-  macro names inside `#if` / `#ifdef` / `#ifndef` / `#elif` are grayed as well.
-  Definedness combines file-local `#define` / `#undef` in source order, macros from
-  the project index, and common compiler built-ins.
+- Inactive preprocessor branches are grayed, including `#if 0`, `#ifdef` of a macro
+  explicitly `#undef`'d in the file, and the unused side of `#else` / `#elif`. Only
+  ordinary code lines inside the inactive branch are gray; preprocessor directive
+  lines (`#if`, `#else`, `#endif`, `#include`, ...) keep their normal color. Macro
+  names inside `#if` / `#ifdef` / `#ifndef` / `#elif` are grayed only when the file
+  explicitly undefines them. Definedness combines file-local `#define` / `#undef` in
+  source order, macros captured from the last real in-editor build (`-D` / `-U`),
+  macros from the project index, and common compiler built-ins; a name that is not
+  known anywhere is treated as *unknown* (it may come from a system header or a build
+  flag), so neither branch is grayed.
+- In-editor builds capture macros from the real compiler commands. Makefile projects
+  use GNU make `--trace` when available (make 4.0+); no dry-run probing or guessed
+  flags are used. Captured macros are session-local. External builds and flags that
+  only exist in a shell environment are not guessed.
+- `compile_commands.json` in the project root is also read when present. Changes to
+  `Makefile` / `*.mk` / `.config` / `compile_commands.json` are detected while the
+  editor is open, clear the captured build macros, and show a reminder to press `F5`.
 - **Global variables and enum constants are red; function locals/parameters are light blue**.
 - Locals are approximated with function-level scope; locals take precedence when names
   collide.
@@ -470,7 +483,9 @@ Format: [c] current file  [a] all files  [Esc] cancel
 `Ctrl+F5` or **Compile > Compile Project** builds the current project:
 
 - If the project root contains `Makefile`, `makefile`, or `GNUmakefile`, `make -C <root>`
-  is used. `make` must be present in `PATH`.
+  is used. `make` must be present in `PATH`. GNU make 4.0+ is run with `--trace` so the
+  real `-D` / `-U` flags can be collected for conditional highlighting; older or
+  non-GNU make falls back to a normal build without macro capture.
 - Otherwise the compiler is detected from `PATH`: `cc` → `gcc` → `clang` for C, and
   `c++` → `g++` → `clang++` for C++. Each `.c/.cc/.cpp/.cxx/.c++` file is compiled to
   `build/obj/<relative-path>.o`; the objects are linked to `build/<project-name>`.
@@ -483,7 +498,9 @@ Format: [c] current file  [a] all files  [Esc] cancel
   While a build is running, `Esc` / `Ctrl+C` cancels it (the compiler process group is
   terminated), and `Up/Down/PgUp/PgDn` or the wheel scrolls the output. After success,
   failure, or cancellation the window remains open with `SUCCESS` / `FAILED` /
-  `CANCELLED`; press `Enter` or `Esc` to close it.
+  `CANCELLED`; press `Enter` or `Esc` to close it. After a successful build, closing
+  the window rebuilds the index automatically for projects up to 2,000 files; larger
+  projects show a reminder to press `F5`.
 - Compilation uses the saved files on disk. There are no per-project flag or
   cross-compiler settings yet; use a Makefile for custom toolchains.
 
@@ -559,9 +576,9 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 509 checks, 0 failures
+test_core: 546 checks, 0 failures
 test_keys:  35 checks, 0 failures
-ui_smoke:  515 checks, 0 failures
+ui_smoke:  519 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this
@@ -595,9 +612,14 @@ for development and testing and is not a primary target platform.
 - Preprocessor conditionals are not expanded; the indexer scans as many `#if` / `#else`
   branches as possible and may list symbols from branches that are not actually compiled.
 - Inactive-code graying is heuristic: function-like macros are not expanded,
-  backslash-continued `#if` conditions are not joined, and macros defined only in
-  system headers or on the compiler command line are unknown. Such branches may be
-  grayed incorrectly.
+  backslash-continued `#if` conditions are not joined, and macros from system
+  headers are unknown. Build macros are captured only from real in-editor builds;
+  external builds and shell-only flags are not guessed, and captured macros are
+  merged project-wide (conflicting definitions become unknown). Unknown conditions
+  are left un-grayed rather than guessed, so some genuinely inactive branches may
+  stay in the normal color.
+- `--trace` macro capture requires GNU make 4.0 or newer; other make programs still
+  build normally but do not update the captured build macros.
 - Local variables use a function-level symbol table; block-level `{}` scopes are
   approximated at function level. Inserting or deleting lines before a function
   temporarily shifts indexed line numbers; press `F5` to rebuild when needed.

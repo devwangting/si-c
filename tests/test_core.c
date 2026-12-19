@@ -281,24 +281,24 @@ static void test_syntax_inactive(void)
           "if 0 else branch is active");
     check(!syntax_line_all_kind(b, 10, HL_INACTIVE),
           "endif after an active branch keeps preprocessor color");
-    check(syntax_word_kind(b, 11, "MISSING", HL_INACTIVE),
-          "undefined macro name in ifdef is gray");
-    check(syntax_line_all_kind(b, 12, HL_INACTIVE),
-          "undefined ifdef branch is gray");
+    check(syntax_word_kind(b, 11, "MISSING", HL_PREPROC),
+          "unknown ifdef macro name is not gray");
+    check(!syntax_line_all_kind(b, 12, HL_INACTIVE),
+          "unknown ifdef branch stays normal");
     check(!syntax_line_all_kind(b, 14, HL_INACTIVE),
-          "elif branch after undefined ifdef is active");
-    check(syntax_line_all_kind(b, 16, HL_INACTIVE),
-          "final else after taken elif is gray");
+          "elif after an unknown branch stays normal");
+    check(!syntax_line_all_kind(b, 16, HL_INACTIVE),
+          "final else after an unknown branch stays normal");
     check(!syntax_line_all_kind(b, 17, HL_INACTIVE),
           "endif after an inactive branch keeps preprocessor color");
-    check(syntax_word_kind(b, 18, "MISSING2", HL_INACTIVE),
-          "undefined ifndef macro name is gray");
+    check(syntax_word_kind(b, 18, "MISSING2", HL_PREPROC),
+          "unknown ifndef macro name is not gray");
     check(!syntax_line_all_kind(b, 19, HL_INACTIVE),
-          "undefined ifndef branch is active");
-    check(syntax_word_kind(b, 21, "MISSING3", HL_INACTIVE),
-          "undefined macro inside defined() is gray");
-    check(syntax_line_all_kind(b, 22, HL_INACTIVE),
-          "defined(undefined) body is gray");
+          "unknown ifndef branch stays normal");
+    check(syntax_word_kind(b, 21, "MISSING3", HL_PREPROC),
+          "unknown macro inside defined() is not gray");
+    check(!syntax_line_all_kind(b, 22, HL_INACTIVE),
+          "defined(unknown) body stays normal");
     check(syntax_word_kind(b, 25, "ON", HL_INACTIVE),
           "macro name is gray after undef");
     check(syntax_line_all_kind(b, 26, HL_INACTIVE),
@@ -307,8 +307,8 @@ static void test_syntax_inactive(void)
           "numeric define comparison enables branch");
     check(syntax_line_all_kind(b, 32, HL_INACTIVE),
           "numeric define comparison disables else branch");
-    check(syntax_line_all_kind(b, 38, HL_INACTIVE),
-          "define inside an inactive branch is hidden from later ifdef");
+    check(!syntax_line_all_kind(b, 38, HL_INACTIVE),
+          "macro hidden by #if 0 is unknown, not gray");
     check(syntax_line_all_kind(b, 40, HL_COMMENT),
           "block comment keeps its comment color");
     check(!syntax_line_all_kind(b, 41, HL_INACTIVE),
@@ -380,9 +380,9 @@ static void test_syntax_inactive(void)
         check(!syntax_line_all_kind(nb, 6, HL_INACTIVE),
               "outer endif keeps preprocessor color");
         check(!syntax_line_all_kind(nb, 8, HL_INACTIVE),
-              "ifndef of an undefined macro is active");
-        check(syntax_line_all_kind(nb, 10, HL_INACTIVE),
-              "else of an active ifndef is gray");
+              "ifndef of an unknown macro stays normal");
+        check(!syntax_line_all_kind(nb, 10, HL_INACTIVE),
+              "else of an unknown ifndef stays normal");
         buf_free(nb);
     }
 
@@ -396,8 +396,8 @@ static void test_syntax_inactive(void)
             "#endif\n";
         Buffer *pb = buf_create("project_macros.c", ptext, strlen(ptext));
 
-        check(syntax_line_all_kind(pb, 1, HL_INACTIVE),
-              "project macro absent starts inactive");
+        check(!syntax_line_all_kind(pb, 1, HL_INACTIVE),
+              "project macro absent leaves branch undecided");
         strlist_push(&macros, "PROJECT_ONLY");
         syntax_set_project_macros(&macros);
         check(!syntax_line_all_kind(pb, 1, HL_INACTIVE),
@@ -405,12 +405,120 @@ static void test_syntax_inactive(void)
         check(syntax_line_all_kind(pb, 3, HL_INACTIVE),
               "project macro change deactivates else branch");
         syntax_set_project_macros(NULL);
-        check(syntax_line_all_kind(pb, 1, HL_INACTIVE),
-              "clearing project macros deactivates branch again");
+        check(!syntax_line_all_kind(pb, 1, HL_INACTIVE),
+              "clearing project macros leaves branch undecided");
         buf_free(pb);
     }
 
+    /* A build-system-only macro must not gray either branch. */
+    {
+        const char *utext =
+            "#if defined(USB)\n"
+            "int usb_on;\n"
+            "#else\n"
+            "int usb_off;\n"
+            "#endif\n"
+            "#if defined(USB)\n"
+            "#if 0\n"
+            "int usb_nested_off;\n"
+            "#endif\n"
+            "int usb_body;\n"
+            "#endif\n";
+        Buffer *ub = buf_create("usb.c", utext, strlen(utext));
+
+        check(!syntax_line_all_kind(ub, 1, HL_INACTIVE),
+              "unknown build macro branch stays normal");
+        check(!syntax_line_all_kind(ub, 3, HL_INACTIVE),
+              "unknown build macro else branch stays normal");
+        check(syntax_word_kind(ub, 0, "USB", HL_PREPROC),
+              "unknown build macro name keeps preprocessor color");
+        check(syntax_line_all_kind(ub, 7, HL_INACTIVE),
+              "nested #if 0 under an unknown macro is still gray");
+        check(!syntax_line_all_kind(ub, 9, HL_INACTIVE),
+              "unknown branch body after nested #if 0 stays normal");
+        buf_free(ub);
+    }
+
     strlist_free(&macros);
+    buf_free(b);
+}
+
+static void test_syntax_build_macros(void)
+{
+    const char *text =
+        "#if defined(USB)\n"
+        "int usb_on;\n"
+        "#else\n"
+        "int usb_off;\n"
+        "#endif\n"
+        "#if CONFIG_USB == 1\n"
+        "int cfg_on;\n"
+        "#endif\n"
+        "#ifdef OLD\n"
+        "int old_on;\n"
+        "#endif\n"
+        "#ifdef CONFLICT\n"
+        "int conflict_on;\n"
+        "#endif\n"
+        "#ifdef PROJECT_ONLY\n"
+        "int project_on;\n"
+        "#endif\n"
+        "#undef USB\n"
+        "#ifdef USB\n"
+        "int usb_after_undef;\n"
+        "#endif\n";
+    Buffer *b = buf_create("build_macros.c", text, strlen(text));
+    StrList defs;
+    StrList undefs;
+    StrList unknown;
+    StrList project;
+
+    strlist_init(&defs);
+    strlist_init(&undefs);
+    strlist_init(&unknown);
+    strlist_init(&project);
+    strlist_push(&defs, "USB");
+    strlist_push(&defs, "CONFIG_USB=1");
+    strlist_push(&undefs, "OLD");
+    strlist_push(&unknown, "CONFLICT");
+    strlist_push(&project, "PROJECT_ONLY");
+    syntax_set_build_macros(&defs, &undefs, &unknown);
+    syntax_set_project_macros(&project);
+
+    check(!syntax_line_all_kind(b, 1, HL_INACTIVE),
+          "build-defined USB activates its branch");
+    check(syntax_line_all_kind(b, 3, HL_INACTIVE),
+          "build-defined USB grays the else branch");
+    check(!syntax_line_all_kind(b, 6, HL_INACTIVE),
+          "numeric build macro drives #if");
+    check(syntax_line_all_kind(b, 9, HL_INACTIVE),
+          "build -U makes an ifdef branch inactive");
+    check(syntax_word_kind(b, 8, "OLD", HL_INACTIVE),
+          "build -U macro name is gray");
+    check(!syntax_line_all_kind(b, 12, HL_INACTIVE),
+          "conflicting build macro stays unknown");
+    check(!syntax_line_all_kind(b, 15, HL_INACTIVE),
+          "project macros still activate branches");
+    check(syntax_line_all_kind(b, 19, HL_INACTIVE),
+          "file-local #undef overrides a build macro");
+    check(syntax_word_kind(b, 18, "USB", HL_INACTIVE),
+          "locally undefined build macro name is gray");
+
+    syntax_set_build_macros(NULL, NULL, NULL);
+    syntax_set_project_macros(NULL);
+    check(!syntax_line_all_kind(b, 1, HL_INACTIVE),
+          "clearing build macros leaves USB undecided");
+    check(!syntax_line_all_kind(b, 3, HL_INACTIVE),
+          "clearing build macros leaves the else branch undecided");
+    check(!syntax_line_all_kind(b, 9, HL_INACTIVE),
+          "clearing build macros leaves OLD undecided");
+    check(!syntax_line_all_kind(b, 12, HL_INACTIVE),
+          "clearing build macros leaves CONFLICT undecided");
+
+    strlist_free(&defs);
+    strlist_free(&undefs);
+    strlist_free(&unknown);
+    strlist_free(&project);
     buf_free(b);
 }
 
@@ -1831,6 +1939,14 @@ static void test_compile_plan(void)
     }
     compile_plan_free(&plan);
 
+    compile_plan_init(&plan);
+    check(compile_plan_make_ex("demo", "/usr/bin/make", true, &plan, &err),
+          "compile: traced make plan builds");
+    check(plan.uses_make && plan.count == 1 &&
+              command_has_arg(&plan.items[0], "--trace"),
+          "compile: traced make plan adds --trace");
+    compile_plan_free(&plan);
+
 #ifndef _WIN32
     {
         const char *old_path = getenv("PATH");
@@ -1853,6 +1969,145 @@ static void test_compile_plan(void)
     }
 #endif
 }
+
+static bool list_has_item(const StrList *l, const char *item)
+{
+    size_t i;
+
+    for (i = 0; i < l->count; i++) {
+        if (strcmp(l->items[i], item) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void test_compile_macros(void)
+{
+    const char *log =
+        "cc -DUSB -DCONFIG_USB=1 -UOLD -I. -c lte_ninet.c\n"
+        "gcc -DUSB -DVERSION=1 -DFLAG -o app main.c\n"
+        "cc -DVERSION=2 -DNAME=\"two words\" -DSEP=1 -DSEP=2\n"
+        "cc -D SPACED -UCONFLICT -DCONFLICT=1\n";
+    StrList defs;
+    StrList undefs;
+    StrList unknown;
+    StrList empty_defs;
+    StrList empty_undefs;
+    StrList empty_unknown;
+
+    strlist_init(&defs);
+    strlist_init(&undefs);
+    strlist_init(&unknown);
+    compile_parse_macros(log, &defs, &undefs, &unknown);
+    check(list_has_item(&defs, "USB"), "compile macros: duplicate -DUSB");
+    check(list_has_item(&defs, "CONFIG_USB=1"),
+          "compile macros: numeric define keeps value");
+    check(list_has_item(&defs, "FLAG"), "compile macros: bare define");
+    check(list_has_item(&defs, "NAME=two words"),
+          "compile macros: quoted value");
+    check(list_has_item(&defs, "SPACED"),
+          "compile macros: separate -D name");
+    check(!list_has_item(&defs, "OLD"), "compile macros: -U is not a define");
+    check(list_has_item(&undefs, "OLD"), "compile macros: -U captured");
+    check(list_has_item(&unknown, "VERSION"),
+          "compile macros: conflicting values become unknown");
+    check(!list_has_item(&defs, "VERSION"),
+          "compile macros: conflicting define removed");
+    check(list_has_item(&unknown, "SEP"),
+          "compile macros: repeated conflicting defines become unknown");
+    check(list_has_item(&unknown, "CONFLICT"),
+          "compile macros: -D and -U conflict becomes unknown");
+    strlist_free(&defs);
+    strlist_free(&undefs);
+    strlist_free(&unknown);
+
+    strlist_init(&empty_defs);
+    strlist_init(&empty_undefs);
+    strlist_init(&empty_unknown);
+    compile_parse_macros("make[1]: Nothing to be done for 'all'.\n",
+                         &empty_defs, &empty_undefs, &empty_unknown);
+    check(empty_defs.count == 0 && empty_undefs.count == 0 &&
+              empty_unknown.count == 0,
+          "compile macros: output without flags yields empty set");
+    strlist_free(&empty_defs);
+    strlist_free(&empty_undefs);
+    strlist_free(&empty_unknown);
+}
+
+#ifndef _WIN32
+static void test_compile_trace_capture(void)
+{
+    char tmpl[] = "/tmp/si-trace-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    char *make = compile_find_program("make");
+    char *path = dir ? path_join(dir, "Makefile") : NULL;
+    const char *rule =
+        "all:\n\t@echo \"cc -DUSB -DCONFIG_USB=1 -c main.c\"\n";
+    char *err = NULL;
+    bool wrote;
+
+    check(dir != NULL && make != NULL && path != NULL,
+          "compile trace: temp project");
+    if (!dir || !make || !path) {
+        free(make);
+        free(path);
+        return;
+    }
+    wrote = file_write_atomic(path, rule, strlen(rule), &err);
+    check(wrote, "compile trace: Makefile written");
+    free(err);
+    if (wrote) {
+        CompilePlan plan_ok;
+
+        compile_plan_init(&plan_ok);
+        check(compile_plan_build(dir, NULL, 0, &plan_ok, &err),
+              "compile trace: Makefile plan builds");
+        if (plan_ok.count == 1 && compile_make_supports_trace(make)) {
+            CompileProcess proc;
+            Str out;
+
+            str_init(&out);
+            if (compile_process_start(&proc, dir, plan_ok.items[0].argv,
+                                      &err)) {
+                while (compile_process_poll(&proc, &out) > 0) {
+                    struct timespec ts;
+
+                    ts.tv_sec = 0;
+                    ts.tv_nsec = 10 * 1000 * 1000;
+                    nanosleep(&ts, NULL);
+                }
+                compile_process_close(&proc);
+                {
+                    StrList defs;
+                    StrList undefs;
+                    StrList unknown;
+
+                    strlist_init(&defs);
+                    strlist_init(&undefs);
+                    strlist_init(&unknown);
+                    compile_parse_macros(out.data ? out.data : "",
+                                         &defs, &undefs, &unknown);
+                    check(list_has_item(&defs, "USB"),
+                          "compile trace: real make flags expose USB");
+                    check(list_has_item(&defs, "CONFIG_USB=1"),
+                          "compile trace: real make flags keep values");
+                    strlist_free(&defs);
+                    strlist_free(&undefs);
+                    strlist_free(&unknown);
+                }
+            }
+            free(err);
+            err = NULL;
+            str_free(&out);
+        }
+        compile_plan_free(&plan_ok);
+    }
+    remove(path);
+    rmdir(dir);
+    free(make);
+    free(path);
+}
+#endif
 
 static void test_compile_sanitize(void)
 {
@@ -1942,11 +2197,16 @@ int main(int argc, char **argv)
     test_names();
     test_syntax();
     test_syntax_inactive();
+    test_syntax_build_macros();
     test_syntax_lists();
     test_type_keys();
     test_folds();
     test_compile_helpers();
     test_compile_plan();
+    test_compile_macros();
+#ifndef _WIN32
+    test_compile_trace_capture();
+#endif
     test_compile_sanitize();
 #ifndef _WIN32
     test_state();

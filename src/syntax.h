@@ -28,7 +28,7 @@ typedef struct {
 
 typedef struct {
     unsigned char *states;
-    unsigned char *inactive;
+    unsigned char *cond;
     size_t count;
     size_t cap;
     uint64_t rev;
@@ -38,6 +38,8 @@ typedef struct {
 void syntax_init(SyntaxCache *syn);
 void syntax_free(SyntaxCache *syn);
 void syntax_set_project_macros(const StrList *macros);
+void syntax_set_build_macros(const StrList *defines, const StrList *undefs,
+                             const StrList *unknowns);
 void syntax_ensure(SyntaxCache *syn, Buffer *b);
 int syntax_line_spans(SyntaxCache *syn, Buffer *b, int line,
 HlSpan *spans, int max_spans);

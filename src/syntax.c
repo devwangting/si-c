@@ -85,18 +85,31 @@ const char *syntax_type_at(size_t index)
 /* ------------------------------------------------------------------ */
 
 #define SYN_MAX_COND_DEPTH 128
-#define SYN_MAX_MACRO_DEPTH 16
+
+/* Rendering state for one line/branch. */
+enum {
+    COND_INACTIVE = 0,
+    COND_ACTIVE = 1,
+    COND_UNKNOWN = 2
+};
+
+/* Definedness of a macro name. */
+enum {
+    MACRO_UNDEFINED = 0,
+    MACRO_DEFINED = 1,
+    MACRO_UNKNOWN = 2
+};
 
 typedef struct {
-    bool parent_active;
-    bool active;
-    bool taken;
+    unsigned char parent;
+    unsigned char active;
+    unsigned char taken; /* 0 = none, 1 = definite, 2 = maybe */
 } CondFrame;
 
 typedef struct {
     char *name;
     char *value;
-    bool defined;
+    unsigned char state;
 } LocalMacro;
 
 typedef struct {
@@ -168,7 +181,42 @@ static const PredefMacro predefs[] = {
 };
 
 static StrList g_project_macros;
+static StrList g_build_defines;
+static StrList g_build_undefs;
+static StrList g_build_unknowns;
 static uint64_t g_macro_rev = 1;
+
+static void copy_strlist(StrList *dst, const StrList *src)
+{
+    size_t i;
+
+    strlist_init(dst);
+    if (!src)
+        return;
+    for (i = 0; i < src->count; i++)
+        strlist_push(dst, src->items[i]);
+}
+
+static bool list_macro_lookup(const StrList *list, const char *name,
+                              size_t len, const char **value)
+{
+    size_t i;
+
+    if (!list)
+        return false;
+    for (i = 0; i < list->count; i++) {
+        const char *entry = list->items[i];
+        const char *eq = strchr(entry, '=');
+        size_t entry_len = eq ? (size_t)(eq - entry) : strlen(entry);
+
+        if (entry_len == len && memcmp(entry, name, len) == 0) {
+            if (value)
+                *value = eq ? eq + 1 : NULL;
+            return true;
+        }
+    }
+    return false;
+}
 
 void syntax_set_project_macros(const StrList *macros)
 {
@@ -181,6 +229,20 @@ void syntax_set_project_macros(const StrList *macros)
             strlist_push(&g_project_macros, macros->items[i]);
         strlist_sort(&g_project_macros);
     }
+    g_macro_rev++;
+    if (g_macro_rev == 0)
+        g_macro_rev = 1;
+}
+
+void syntax_set_build_macros(const StrList *defines, const StrList *undefs,
+                             const StrList *unknowns)
+{
+    strlist_free(&g_build_defines);
+    strlist_free(&g_build_undefs);
+    strlist_free(&g_build_unknowns);
+    copy_strlist(&g_build_defines, defines);
+    copy_strlist(&g_build_undefs, undefs);
+    copy_strlist(&g_build_unknowns, unknowns);
     g_macro_rev++;
     if (g_macro_rev == 0)
         g_macro_rev = 1;
@@ -230,14 +292,15 @@ static LocalMacro *local_macro_slot(LocalMacroList *l, const char *name,
 }
 
 static void local_macro_set(LocalMacroList *l, const char *name, size_t len,
-                            const char *value, size_t value_len, bool defined)
+                            const char *value, size_t value_len,
+                            unsigned char state)
 {
     LocalMacro *m = local_macro_slot(l, name, len);
 
     free(m->value);
     m->value = NULL;
-    m->defined = defined;
-    if (defined && value && value_len > 0)
+    m->state = state;
+    if (state == MACRO_DEFINED && value && value_len > 0)
         m->value = xstrndup(value, value_len);
 }
 
@@ -274,7 +337,6 @@ typedef struct {
     const char *p;
     const char *end;
     const LocalMacroList *local;
-    int depth;
 } PpExpr;
 
 static void pp_skip(PpExpr *e)
@@ -298,16 +360,110 @@ static bool pp_read_ident(const char **pp, const char *end,
     return true;
 }
 
-static bool pp_macro_known(const LocalMacroList *local, const char *name,
-                           size_t len)
+static bool parse_number(const char *s, long *out)
+{
+    char *end;
+    long value;
+
+    if (!s || !*s)
+        return false;
+    value = strtol(s, &end, 0);
+    if (end == s)
+        return false;
+    while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L')
+        end++;
+    if (*end != '\0')
+        return false;
+    *out = value;
+    return true;
+}
+
+static unsigned char pp_macro_state(const LocalMacroList *local,
+                                    const char *name, size_t len)
 {
     const LocalMacro *m = local_macro_find_const(local, name, len);
 
     if (m)
-        return m->defined;
+        return m->state;
+    if (list_macro_lookup(&g_build_unknowns, name, len, NULL))
+        return MACRO_UNKNOWN;
+    if (list_macro_lookup(&g_build_undefs, name, len, NULL))
+        return MACRO_UNDEFINED;
+    if (list_macro_lookup(&g_build_defines, name, len, NULL))
+        return MACRO_DEFINED;
     if (predef_lookup(name, len, NULL))
+        return MACRO_DEFINED;
+    if (strlist_contains_n(&g_project_macros, name, len))
+        return MACRO_DEFINED;
+    return MACRO_UNKNOWN;
+}
+
+static bool pp_value_known(const LocalMacroList *local, const char *name,
+                           size_t len)
+{
+    const LocalMacro *m = local_macro_find_const(local, name, len);
+    long value;
+
+    if (m) {
+        if (m->state == MACRO_UNDEFINED)
+            return true;
+        if (m->state == MACRO_DEFINED)
+            return parse_number(m->value, &value);
+        return false;
+    }
+    if (list_macro_lookup(&g_build_unknowns, name, len, NULL))
+        return false;
+    if (list_macro_lookup(&g_build_undefs, name, len, NULL))
         return true;
-    return strlist_contains_n(&g_project_macros, name, len);
+    {
+        const char *value_text = NULL;
+
+        if (list_macro_lookup(&g_build_defines, name, len, &value_text))
+            return !value_text || parse_number(value_text, &value);
+    }
+    return predef_lookup(name, len, NULL);
+}
+
+/*
+ * A condition is only safe to evaluate when every macro it references has a
+ * known value.  Names that may come from the build system, a system header,
+ * or a compiler flag stay unknown and must not gray either branch.
+ */
+static bool pp_expr_has_unknown(const char *text, size_t len,
+                                const LocalMacroList *local)
+{
+    const char *p = text;
+    const char *end = text + len;
+
+    while (p < end) {
+        const char *name = NULL;
+        size_t n = 0;
+
+        while (p < end && !(isalpha((unsigned char)*p) || *p == '_'))
+            p++;
+        if (p >= end || !pp_read_ident(&p, end, &name, &n))
+            break;
+        if (n == 7 && memcmp(name, "defined", 7) == 0) {
+            const char *target = NULL;
+            size_t target_len = 0;
+
+            while (p < end && isspace((unsigned char)*p))
+                p++;
+            if (p < end && *p == '(') {
+                p++;
+                while (p < end && isspace((unsigned char)*p))
+                    p++;
+            }
+            if (!pp_read_ident(&p, end, &target, &target_len))
+                return true;
+            if (pp_macro_state(local, target, target_len) == MACRO_UNKNOWN)
+                return true;
+            continue;
+        }
+        if (!pp_value_known(local, name, n))
+            return true;
+    }
+    return false;
 }
 
 static long pp_eval_expr(PpExpr *e);
@@ -318,24 +474,26 @@ static long pp_macro_value(PpExpr *e, const char *name, size_t len)
     long value;
 
     if (m) {
-        PpExpr sub;
-        if (!m->defined)
+        if (m->state == MACRO_UNDEFINED)
             return 0;
-        if (!m->value || !*m->value)
+        if (m->state == MACRO_DEFINED && parse_number(m->value, &value))
+            return value;
+        return 1;
+    }
+    {
+        const char *value_text = NULL;
+
+        if (list_macro_lookup(&g_build_defines, name, len, &value_text)) {
+            if (value_text && parse_number(value_text, &value))
+                return value;
             return 1;
-        if (e->depth >= SYN_MAX_MACRO_DEPTH)
-            return 1;
-        sub.p = m->value;
-        sub.end = m->value + strlen(m->value);
-        sub.local = e->local;
-        sub.depth = e->depth + 1;
-        return pp_eval_expr(&sub);
+        }
+        if (list_macro_lookup(&g_build_undefs, name, len, NULL))
+            return 0;
     }
     if (predef_lookup(name, len, &value))
         return value;
-    if (strlist_contains_n(&g_project_macros, name, len))
-        return 1;
-    return 0;
+    return 1;
 }
 
 static long pp_primary(PpExpr *e)
@@ -382,7 +540,8 @@ static long pp_primary(PpExpr *e)
                 }
                 if (!pp_read_ident(&e->p, e->end, &target, &target_len))
                     return 0;
-                known = pp_macro_known(e->local, target, target_len);
+                known = pp_macro_state(e->local, target, target_len) ==
+                        MACRO_DEFINED;
                 pp_skip(e);
                 if (paren && e->p < e->end && *e->p == ')')
                     e->p++;
@@ -577,8 +736,15 @@ static bool pp_eval_text(const char *text, size_t len,
     e.p = text;
     e.end = text + len;
     e.local = local;
-    e.depth = 0;
     return pp_eval_expr(&e) != 0;
+}
+
+static unsigned char pp_eval_cond(const char *text, size_t len,
+                                  const LocalMacroList *local)
+{
+    if (pp_expr_has_unknown(text, len, local))
+        return COND_UNKNOWN;
+    return pp_eval_text(text, len, local) ? COND_ACTIVE : COND_INACTIVE;
 }
 
 static const char *skip_space_ptr(const char *p, const char *end)
@@ -610,21 +776,31 @@ static bool directive_parts(Buffer *b, int line, const char **word,
 }
 
 static void cond_push(CondFrame *conds, int *ncond, int *ignored,
-                      bool parent_active, bool value)
+                      unsigned char parent, unsigned char active)
 {
     if (*ncond < SYN_MAX_COND_DEPTH) {
         CondFrame *f = &conds[*ncond];
-        f->parent_active = parent_active;
-        f->active = parent_active && value;
-        f->taken = value;
+        f->parent = parent;
+        f->active = active;
+        f->taken = active == COND_ACTIVE ? 1 :
+                   (active == COND_UNKNOWN ? 2 : 0);
         (*ncond)++;
     } else {
         (*ignored)++;
     }
 }
 
-static void handle_conditional_line(Buffer *b, int line, bool active,
-                                    CondFrame *conds, int *ncond, int *ignored,
+static void cond_update_taken(CondFrame *f)
+{
+    if (f->active == COND_ACTIVE)
+        f->taken = 1;
+    else if (f->active == COND_UNKNOWN && f->taken != 1)
+        f->taken = 2;
+}
+
+static void handle_conditional_line(Buffer *b, int line,
+                                    unsigned char parent, CondFrame *conds,
+                                    int *ncond, int *ignored,
                                     LocalMacroList *macros)
 {
     const char *word = NULL;
@@ -639,44 +815,67 @@ static void handle_conditional_line(Buffer *b, int line, bool active,
     if ((word_len == 2 && memcmp(word, "if", 2) == 0) ||
         (word_len == 5 && memcmp(word, "ifdef", 5) == 0) ||
         (word_len == 6 && memcmp(word, "ifndef", 6) == 0)) {
-        bool value = false;
-        const char *p = skip_space_ptr(rest, end);
+        unsigned char value = COND_INACTIVE;
 
-        if (active) {
+        if (parent != COND_INACTIVE) {
+            const char *p = skip_space_ptr(rest, end);
             if (word_len == 2) {
-                value = pp_eval_text(p, (size_t)(end - p), macros);
+                value = pp_eval_cond(p, (size_t)(end - p), macros);
             } else {
                 const char *name = NULL;
                 size_t name_len = 0;
                 if (pp_read_ident(&p, end, &name, &name_len)) {
-                    bool known = pp_macro_known(macros, name, name_len);
-                    value = word_len == 5 ? known : !known;
+                    unsigned char state =
+                        pp_macro_state(macros, name, name_len);
+                    if (state == MACRO_UNKNOWN)
+                        value = COND_UNKNOWN;
+                    else
+                        value = (word_len == 5 ?
+                                 state == MACRO_DEFINED :
+                                 state != MACRO_DEFINED) ?
+                                COND_ACTIVE : COND_INACTIVE;
                 } else {
-                    value = word_len == 6;
+                    value = COND_UNKNOWN;
                 }
             }
+            if (parent == COND_UNKNOWN && value == COND_ACTIVE)
+                value = COND_UNKNOWN;
         }
-        cond_push(conds, ncond, ignored, active, value);
+        cond_push(conds, ncond, ignored, parent, value);
         return;
     }
     if (word_len == 4 && memcmp(word, "elif", 4) == 0) {
         if (*ignored == 0 && *ncond > 0) {
             CondFrame *f = &conds[*ncond - 1];
-            bool value = false;
-            if (f->parent_active && !f->taken) {
+            if (f->parent == COND_INACTIVE || f->taken == 1) {
+                f->active = COND_INACTIVE;
+            } else {
                 const char *p = skip_space_ptr(rest, end);
-                value = pp_eval_text(p, (size_t)(end - p), macros);
+                unsigned char value =
+                    pp_eval_cond(p, (size_t)(end - p), macros);
+                if (f->parent == COND_UNKNOWN || f->taken == 2) {
+                    f->active = value == COND_INACTIVE ?
+                                COND_INACTIVE : COND_UNKNOWN;
+                } else {
+                    f->active = value;
+                }
             }
-            f->active = f->parent_active && !f->taken && value;
-            f->taken = f->taken || value;
+            cond_update_taken(f);
         }
         return;
     }
     if (word_len == 4 && memcmp(word, "else", 4) == 0) {
         if (*ignored == 0 && *ncond > 0) {
             CondFrame *f = &conds[*ncond - 1];
-            f->active = f->parent_active && !f->taken;
-            f->taken = true;
+            if (f->parent != COND_ACTIVE)
+                f->active = f->parent;
+            else if (f->taken == 1)
+                f->active = COND_INACTIVE;
+            else if (f->taken == 2)
+                f->active = COND_UNKNOWN;
+            else
+                f->active = COND_ACTIVE;
+            f->taken = 1;
         }
         return;
     }
@@ -687,7 +886,7 @@ static void handle_conditional_line(Buffer *b, int line, bool active,
             (*ncond)--;
         return;
     }
-    if (!active)
+    if (parent == COND_INACTIVE)
         return;
     if (word_len == 6 && memcmp(word, "define", 6) == 0) {
         const char *p = skip_space_ptr(rest, end);
@@ -695,46 +894,71 @@ static void handle_conditional_line(Buffer *b, int line, bool active,
         size_t name_len = 0;
         const char *value = NULL;
         size_t value_len = 0;
+        bool function_like = false;
 
         if (!pp_read_ident(&p, end, &name, &name_len))
             return;
-        if (p < end && *p == '(') {
-            /* Function-like macro: treat it as defined with value 1. */
-            local_macro_set(macros, name, name_len, NULL, 0, true);
+        function_like = p < end && *p == '(';
+        if (!function_like) {
+            p = skip_space_ptr(p, end);
+            value = p;
+            while (p < end) {
+                if (p + 1 < end && p[0] == '/' && p[1] == '/') {
+                    end = p;
+                    break;
+                }
+                if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+                    end = p;
+                    break;
+                }
+                p++;
+            }
+            while (end > value && isspace((unsigned char)end[-1]))
+                end--;
+            value_len = (size_t)(end - value);
+        }
+        if (parent == COND_UNKNOWN) {
+            const LocalMacro *old =
+                local_macro_find_const(macros, name, name_len);
+            if (old && old->state == MACRO_DEFINED)
+                local_macro_set(macros, name, name_len, NULL, 0,
+                                MACRO_DEFINED);
+            else
+                local_macro_set(macros, name, name_len, NULL, 0,
+                                MACRO_UNKNOWN);
             return;
         }
-        p = skip_space_ptr(p, end);
-        value = p;
-        while (p < end) {
-            if (p + 1 < end && p[0] == '/' && p[1] == '/') {
-                end = p;
-                break;
-            }
-            if (p + 1 < end && p[0] == '/' && p[1] == '*') {
-                end = p;
-                break;
-            }
-            p++;
-        }
-        while (end > value && isspace((unsigned char)end[-1]))
-            end--;
-        value_len = (size_t)(end - value);
-        local_macro_set(macros, name, name_len, value, value_len, true);
+        local_macro_set(macros, name, name_len, value, value_len,
+                        MACRO_DEFINED);
         return;
     }
     if (word_len == 5 && memcmp(word, "undef", 5) == 0) {
         const char *p = skip_space_ptr(rest, end);
         const char *name = NULL;
         size_t name_len = 0;
-        if (pp_read_ident(&p, end, &name, &name_len))
-            local_macro_set(macros, name, name_len, NULL, 0, false);
+
+        if (!pp_read_ident(&p, end, &name, &name_len))
+            return;
+        if (parent == COND_UNKNOWN) {
+            const LocalMacro *old =
+                local_macro_find_const(macros, name, name_len);
+            if (old && old->state == MACRO_UNDEFINED)
+                local_macro_set(macros, name, name_len, NULL, 0,
+                                MACRO_UNDEFINED);
+            else
+                local_macro_set(macros, name, name_len, NULL, 0,
+                                MACRO_UNKNOWN);
+            return;
+        }
+        local_macro_set(macros, name, name_len, NULL, 0, MACRO_UNDEFINED);
     }
 }
 
 typedef enum {
     FILE_MACRO_NONE = 0,
     FILE_MACRO_DEFINED,
-    FILE_MACRO_UNDEFINED
+    FILE_MACRO_UNDEFINED,
+    FILE_MACRO_UNKNOWN
 } FileMacroState;
 
 static FileMacroState file_macro_state(Buffer *b, SyntaxCache *syn,
@@ -755,7 +979,7 @@ static FileMacroState file_macro_state(Buffer *b, SyntaxCache *syn,
 
         if ((size_t)line >= syn->count)
             break;
-        if (syn->inactive && syn->inactive[line])
+        if (syn->cond && syn->cond[line] == COND_INACTIVE)
             continue;
         if (syn->states && syn->states[line])
             continue;
@@ -771,21 +995,37 @@ static FileMacroState file_macro_state(Buffer *b, SyntaxCache *syn,
             continue;
         if (mlen != len || memcmp(mname, name, len) != 0)
             continue;
-        result = word_len == 6 ? FILE_MACRO_DEFINED : FILE_MACRO_UNDEFINED;
+        if (syn->cond && syn->cond[line] == COND_UNKNOWN)
+            result = FILE_MACRO_UNKNOWN;
+        else
+            result = word_len == 6 ?
+                     FILE_MACRO_DEFINED : FILE_MACRO_UNDEFINED;
     }
     return result;
 }
 
-static bool macro_known_at(Buffer *b, SyntaxCache *syn, int line,
-                           const char *name, size_t len)
+static unsigned char macro_state_at(Buffer *b, SyntaxCache *syn, int line,
+                                    const char *name, size_t len)
 {
     FileMacroState state = file_macro_state(b, syn, line - 1, name, len);
 
-    if (state != FILE_MACRO_NONE)
-        return state == FILE_MACRO_DEFINED;
+    if (state == FILE_MACRO_DEFINED)
+        return MACRO_DEFINED;
+    if (state == FILE_MACRO_UNDEFINED)
+        return MACRO_UNDEFINED;
+    if (state == FILE_MACRO_UNKNOWN)
+        return MACRO_UNKNOWN;
+    if (list_macro_lookup(&g_build_unknowns, name, len, NULL))
+        return MACRO_UNKNOWN;
+    if (list_macro_lookup(&g_build_undefs, name, len, NULL))
+        return MACRO_UNDEFINED;
+    if (list_macro_lookup(&g_build_defines, name, len, NULL))
+        return MACRO_DEFINED;
     if (predef_lookup(name, len, NULL))
-        return true;
-    return strlist_contains_n(&g_project_macros, name, len);
+        return MACRO_DEFINED;
+    if (strlist_contains_n(&g_project_macros, name, len))
+        return MACRO_DEFINED;
+    return MACRO_UNKNOWN;
 }
 
 static bool cond_syntax_word(const char *s, size_t len)
@@ -814,7 +1054,7 @@ static bool line_is_conditional(Buffer *b, int line)
 void syntax_init(SyntaxCache *syn)
 {
     syn->states = NULL;
-    syn->inactive = NULL;
+    syn->cond = NULL;
     syn->count = 0;
     syn->cap = 0;
     syn->rev = 0;
@@ -824,9 +1064,9 @@ void syntax_init(SyntaxCache *syn)
 void syntax_free(SyntaxCache *syn)
 {
     free(syn->states);
-    free(syn->inactive);
+    free(syn->cond);
     syn->states = NULL;
-    syn->inactive = NULL;
+    syn->cond = NULL;
     syn->count = 0;
     syn->cap = 0;
     syn->rev = 0;
@@ -864,7 +1104,7 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
     if (syn->cap < n) {
         syn->cap = n + 16;
         syn->states = xrealloc(syn->states, syn->cap);
-        syn->inactive = xrealloc(syn->inactive, syn->cap);
+        syn->cond = xrealloc(syn->cond, syn->cap);
     }
     syn->count = n;
     memset(&macros, 0, sizeof(macros));
@@ -875,10 +1115,11 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
         int i = (int)start;
         int lim = (int)end;
         unsigned char line_state = state;
-        bool active = ncond > 0 ? conds[ncond - 1].active : true;
+        unsigned char cond_state = ncond > 0 ?
+                                   conds[ncond - 1].active : COND_ACTIVE;
 
         syn->states[line] = state;
-        syn->inactive[line] = active ? 0 : 1;
+        syn->cond[line] = cond_state;
 
         while (i < lim) {
             char c = b->data[i];
@@ -904,7 +1145,7 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
             }
         }
         if (line_state == 0)
-            handle_conditional_line(b, (int)line, active, conds, &ncond,
+            handle_conditional_line(b, (int)line, cond_state, conds, &ncond,
                                     &ignored, &macros);
     }
     syn->macro_rev = g_macro_rev;
@@ -968,8 +1209,8 @@ HlSpan *spans, int max_spans)
     }
     if (preproc)
         cond = line_is_conditional(b, line);
-    if (!preproc && syn->inactive && (size_t)line < syn->count &&
-        syn->inactive[line]) {
+    if (!preproc && syn->cond && (size_t)line < syn->count &&
+        syn->cond[line] == COND_INACTIVE) {
         int rel_end = (int)(end - start);
         if (rel_end > 0)
             emit_span(spans, max_spans, &count, 0, rel_end, HL_INACTIVE);
@@ -1041,8 +1282,8 @@ HlSpan *spans, int max_spans)
                 HlKind kind = HL_PREPROC;
                 if (cond &&
                     !cond_syntax_word(b->data + begin, (size_t)(i - begin)) &&
-                    !macro_known_at(b, syn, line, b->data + begin,
-                                    (size_t)(i - begin)))
+                    macro_state_at(b, syn, line, b->data + begin,
+                                   (size_t)(i - begin)) == MACRO_UNDEFINED)
                     kind = HL_INACTIVE;
                 emit_span(spans, max_spans, &count, begin, i, kind);
             } else if (is_keyword(b->data + begin, (size_t)(i - begin)))

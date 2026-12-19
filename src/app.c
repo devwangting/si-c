@@ -439,6 +439,140 @@ static int cmp_symbol_ptr_name(const void *pa, const void *pb)
     return (int)(*sa)->kind - (int)(*sb)->kind;
 }
 
+static void app_strlist_copy(StrList *dst, const StrList *src)
+{
+    size_t i;
+
+    strlist_init(dst);
+    if (!src)
+        return;
+    for (i = 0; i < src->count; i++)
+        strlist_push(dst, src->items[i]);
+}
+
+static void app_build_macros_clear(App *a)
+{
+    strlist_free(&a->build_defines);
+    strlist_free(&a->build_undefs);
+    strlist_free(&a->build_unknowns);
+    strlist_init(&a->build_defines);
+    strlist_init(&a->build_undefs);
+    strlist_init(&a->build_unknowns);
+    a->build_config_changed = false;
+    syntax_set_build_macros(NULL, NULL, NULL);
+}
+
+static void app_build_macros_set(App *a, const StrList *defines,
+                                 const StrList *undefs,
+                                 const StrList *unknowns)
+{
+    app_build_macros_clear(a);
+    app_strlist_copy(&a->build_defines, defines);
+    app_strlist_copy(&a->build_undefs, undefs);
+    app_strlist_copy(&a->build_unknowns, unknowns);
+    syntax_set_build_macros(&a->build_defines, &a->build_undefs,
+                            &a->build_unknowns);
+}
+
+static long long app_build_config_stamp(const App *a)
+{
+    static const char *const names[] = {
+        "Makefile", "makefile", "GNUmakefile", ".config",
+        "compile_commands.json"
+    };
+    long long stamp = 0;
+    size_t i;
+
+    if (!a->project.root || !*a->project.root)
+        return 0;
+    for (i = 0; i < SI_ARRAY_LEN(names); i++) {
+        char *path = path_join(a->project.root, names[i]);
+        long long size;
+        long long mtime;
+
+        if (path_stat_info(path, &size, &mtime))
+            stamp = stamp * 131 + size * 17 + mtime + (long long)(i + 1);
+        free(path);
+    }
+    {
+        DirIter *it = dir_open(a->project.root);
+        DirEntry ent;
+
+        if (it) {
+            while (dir_next(it, &ent)) {
+                size_t n;
+                char *path;
+                long long size;
+                long long mtime;
+
+                if (ent.is_dir)
+                    continue;
+                n = strlen(ent.name);
+                if (n < 3 || strcmp(ent.name + n - 3, ".mk") != 0)
+                    continue;
+                path = path_join(a->project.root, ent.name);
+                if (path_stat_info(path, &size, &mtime))
+                    stamp = stamp * 131 + size * 17 + mtime;
+                free(path);
+            }
+            dir_close(it);
+        }
+    }
+    return stamp;
+}
+
+static void app_build_load_compile_commands(App *a)
+{
+    char *path;
+    char *text = NULL;
+    size_t len = 0;
+    StrList defines;
+    StrList undefs;
+    StrList unknowns;
+
+    if (!a->project.root || !*a->project.root)
+        return;
+    path = path_join(a->project.root, "compile_commands.json");
+    if (!path_is_file(path) ||
+        !file_read_all(path, SI_MAX_FILE_SIZE, &text, &len, NULL)) {
+        free(path);
+        return;
+    }
+    free(path);
+    strlist_init(&defines);
+    strlist_init(&undefs);
+    strlist_init(&unknowns);
+    compile_parse_macros(text, &defines, &undefs, &unknowns);
+    if (defines.count || undefs.count || unknowns.count)
+        app_build_macros_set(a, &defines, &undefs, &unknowns);
+    strlist_free(&defines);
+    strlist_free(&undefs);
+    strlist_free(&unknowns);
+    free(text);
+}
+
+static bool app_check_build_config(App *a)
+{
+    long long stamp;
+
+    if (!a->project.root || !*a->project.root)
+        return false;
+    stamp = app_build_config_stamp(a);
+    if (a->build_config_stamp == 0) {
+        a->build_config_stamp = stamp;
+        return false;
+    }
+    if (stamp == a->build_config_stamp)
+        return false;
+    a->build_config_stamp = stamp;
+    app_build_macros_clear(a);
+    app_build_load_compile_commands(a);
+    a->build_config_changed = true;
+    app_set_status(a,
+                   "Build configuration changed; press F5 to rebuild the index");
+    return true;
+}
+
 void app_rebuild_globals(App *a)
 {
     size_t i;
@@ -5014,6 +5148,9 @@ static void app_reload_project(App *a)
     app_buffer(a)->path)
     : -1;
     app_rebuild_globals(a);
+    a->build_config_stamp = app_build_config_stamp(a);
+    app_build_load_compile_commands(a);
+    a->build_config_changed = false;
     if (a->file_sel >= (int)a->project.file_count)
     a->file_sel = (int)a->project.file_count - 1;
     if (a->file_sel < 0)
@@ -5764,6 +5901,9 @@ static bool app_change_project(App *a, const char *root, bool create)
     if (!from_cache)
     project_cache_save(&a->project, NULL);
     app_rebuild_globals(a);
+    app_build_macros_clear(a);
+    a->build_config_stamp = app_build_config_stamp(a);
+    app_build_load_compile_commands(a);
     a->file_sel = 0;
     a->file_scroll = 0;
     a->sym_sel = 0;
@@ -5901,6 +6041,14 @@ static void dir_picker_load(App *a, const char *path)
     path = a->project.root ? a->project.root : ".";
     snprintf(resolved, sizeof(resolved), "%s", path);
     path_to_slashes(resolved);
+    {
+        char *abs = path_abs(resolved);
+
+        if (abs) {
+            snprintf(resolved, sizeof(resolved), "%s", abs);
+            free(abs);
+        }
+    }
     strlist_init(&names);
     it = dir_open(resolved);
     if (!it) {
@@ -6801,6 +6949,20 @@ static void app_compile_scroll(App *a, int delta, bool absolute, int value)
     a->compile_follow = a->compile_scroll == max;
 }
 
+static void app_compile_finish_index(App *a)
+{
+    if (!a->compile_index_stale)
+        return;
+    a->compile_index_stale = false;
+    if (a->project.file_count > 0 &&
+        a->project.file_count <= SI_RELATION_AUTO_MAX_FILES) {
+        app_reload_project(a);
+    } else {
+        app_set_status(a,
+                       "Build finished; press F5 to rebuild the index");
+    }
+}
+
 static bool app_compile_key(App *a, KeyEvent *ev, bool running)
 {
     int page = a->compile_visible_rows > 2 ? a->compile_visible_rows - 2 : 8;
@@ -6813,6 +6975,7 @@ static bool app_compile_key(App *a, KeyEvent *ev, bool running)
         return true;
         a->compile_active = false;
         app_set_status(a, "Compile window closed");
+        app_compile_finish_index(a);
         return false;
     }
     if (ev->code == KEY_MOUSE) {
@@ -6837,6 +7000,7 @@ static bool app_compile_key(App *a, KeyEvent *ev, bool running)
     else if (!running && ev->code == KEY_ENTER) {
         a->compile_active = false;
         app_set_status(a, "Compile window closed");
+        app_compile_finish_index(a);
     }
     return false;
 }
@@ -6925,6 +7089,26 @@ bool *cancelled, bool *ok)
     }
 }
 
+static void app_compile_capture_macros(App *a)
+{
+    StrList defines;
+    StrList undefs;
+    StrList unknowns;
+
+    if (!a->compile_log.data || a->compile_log.len == 0)
+        return;
+    strlist_init(&defines);
+    strlist_init(&undefs);
+    strlist_init(&unknowns);
+    compile_parse_macros(a->compile_log.data, &defines, &undefs, &unknowns);
+    if (defines.count || undefs.count || unknowns.count)
+        app_build_macros_set(a, &defines, &undefs, &unknowns);
+    strlist_free(&defines);
+    strlist_free(&undefs);
+    strlist_free(&unknowns);
+    a->build_config_stamp = app_build_config_stamp(a);
+}
+
 static void app_compile_begin(App *a)
 {
     CompilePlan plan;
@@ -6955,6 +7139,7 @@ static void app_compile_begin(App *a)
     a->compile_visible_rows = 0;
     a->compile_started = (long)time(NULL);
     a->compile_cmd[0] = '\0';
+    a->compile_index_stale = false;
     snprintf(a->compile_status, sizeof(a->compile_status), "FAILED");
 
     if (!a->project.root || !*a->project.root) {
@@ -7025,6 +7210,14 @@ static void app_compile_begin(App *a)
         str_printf(&a->compile_log, "\n[SUCCESS] finished in %lds\n", elapsed);
         if (plan.output)
         str_printf(&a->compile_log, "Output: %s\n", plan.output);
+        app_compile_capture_macros(a);
+        a->compile_index_stale = true;
+        if (a->project.file_count <= SI_RELATION_AUTO_MAX_FILES)
+            str_puts(&a->compile_log,
+                     "[INDEX] close this window to rebuild the project index.\n");
+        else
+            str_puts(&a->compile_log,
+                     "[INDEX] press F5 to rebuild the project index.\n");
         app_set_status(a, "Compile succeeded: %s",
         plan.output ? plan.output : "make");
     } else {
@@ -9241,6 +9434,9 @@ int initial_cursor)
     memset(&a, 0, sizeof(a));
     memset(&project, 0, sizeof(project));
     strlist_init(&a.recent_projects);
+    strlist_init(&a.build_defines);
+    strlist_init(&a.build_undefs);
+    strlist_init(&a.build_unknowns);
     state_positions_init(&a.positions);
     a.active = -1;
     a.active_project_file = -1;
@@ -9283,6 +9479,8 @@ int initial_cursor)
         if (!from_cache)
         project_cache_save(&a.project, NULL);
         app_rebuild_globals(&a);
+        a.build_config_stamp = app_build_config_stamp(&a);
+        app_build_load_compile_commands(&a);
         app_layout(&a);
         app_file_filter_reset(&a);
 
@@ -9429,11 +9627,20 @@ int initial_cursor)
             continue;
         }
 
-        rc = term_read_key_timeout(&ev, app_live_info_wait_ms(&a));
+        {
+            int wait_ms = app_live_info_wait_ms(&a);
+
+            if (wait_ms < 0 || wait_ms > 2000)
+                wait_ms = 2000;
+            rc = term_read_key_timeout(&ev, wait_ms);
+        }
         if (rc < 0)
         break;
-        if (rc == 0)
-        continue;
+        if (rc == 0) {
+            app_check_build_config(&a);
+            continue;
+        }
+        app_check_build_config(&a);
         app_handle_key(&a, &ev);
         if (a.focus == FOCUS_EDITOR) {
             sync_outline_to_cursor(&a);
@@ -9478,6 +9685,7 @@ int initial_cursor)
         }
         free(a.locals);
     }
+    app_build_macros_clear(&a);
     state_positions_free(&a.positions);
     strlist_free(&a.recent_projects);
     strlist_free(&a.globals);

@@ -142,6 +142,11 @@ typedef struct {
     StrList globals;
     StrList types;
     StrList macros;
+    StrList build_defines;
+    StrList build_undefs;
+    StrList build_unknowns;
+    long long build_config_stamp;
+    bool build_config_changed;
     LocalVar *locals;
     size_t nlocals;
     size_t clocals;
@@ -242,6 +247,7 @@ typedef struct {
     bool compile_ok;
     bool compile_cancelled;
     bool compile_follow;
+    bool compile_index_stale;
     int compile_exit;
     Str compile_log;
     int compile_scroll;

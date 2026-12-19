@@ -104,6 +104,9 @@ int main(int argc, char **argv)
     }
     memset(&a, 0, sizeof(a));
     strlist_init(&a.recent_projects);
+    strlist_init(&a.build_defines);
+    strlist_init(&a.build_undefs);
+    strlist_init(&a.build_unknowns);
     state_positions_init(&a.positions);
     a.project = p;
     app_rebuild_globals(&a);
@@ -1886,6 +1889,26 @@ int main(int argc, char **argv)
     key(&a, 15, NULL); /* Ctrl+O */
     check(a.dir_active && !a.dir_for_new, "Ctrl+O opens project folder picker");
     key(&a, KEY_ESC, NULL);
+    /* An empty-workspace picker starts at "." and must still go up. */
+    {
+        char *saved_root = a.project.root;
+        char *parent;
+
+        a.project.root = NULL;
+        key(&a, 15, NULL); /* Ctrl+O */
+        check(a.dir_active && !a.dir_for_new,
+              "Ctrl+O opens empty-workspace folder picker");
+        check(a.dir_path[0] == '/', "folder picker resolves an absolute path");
+        parent = path_dirname(a.dir_path);
+        key(&a, KEY_DOWN, NULL);
+        check(a.dir_sel == 1, "folder picker selects the parent entry");
+        key(&a, KEY_ENTER, NULL);
+        check(strcmp(a.dir_path, parent) == 0,
+              "parent entry navigates to the previous directory");
+        free(parent);
+        key(&a, KEY_ESC, NULL);
+        a.project.root = saved_root;
+    }
     key(&a, KEY_F6, NULL);
     check(a.prompt == PROMPT_FORMAT, "F6 format code");
     key(&a, KEY_ESC, NULL);
@@ -2314,6 +2337,12 @@ int main(int argc, char **argv)
             rmdir(obj_dir);
             rmdir(build_dir);
             remove(main_path);
+            {
+                char *cache = path_join(dir, ".si-index");
+
+                remove(cache);
+                free(cache);
+            }
             rmdir(dir);
             free(out_path);
             free(obj_dir);
@@ -2381,6 +2410,10 @@ int main(int argc, char **argv)
     free(a.fwd);
     free(a.home.path);
     str_free(&a.compile_log);
+    strlist_free(&a.build_defines);
+    strlist_free(&a.build_undefs);
+    strlist_free(&a.build_unknowns);
+    syntax_set_build_macros(NULL, NULL, NULL);
     state_positions_free(&a.positions);
     strlist_free(&a.recent_projects);
     strlist_free(&a.globals);

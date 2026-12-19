@@ -950,7 +950,7 @@ static void draw_file_row(App *a, Str *out, int row)
         snprintf(dir, sizeof(dir), "./");
     }
 
-    /* Two columns: file name on the left, directory path on the right. */
+    /* Two columns: directory path on the left, file name on the right. */
     name_w = (a->rw - 1) / 2;
     if (name_w < 8)
         name_w = 8;
@@ -962,18 +962,18 @@ static void draw_file_row(App *a, Str *out, int row)
     if (path_w < 1)
         path_w = 1;
 
-    snprintf(label, sizeof(label), "%c %s%s", idx == active_fi ? '>' : ' ',
-             base, b && buf_is_dirty(b) ? "*" : "");
-    draw_file_text(out, label, strlen(label), name_w, true, 2,
-                   a->file_filter, bg, fg);
+    path_shorten(dir, path_w, shortpath, sizeof(shortpath));
+    draw_file_text(out, shortpath, strlen(shortpath), path_w, true, -1,
+                   "", bg, fg);
 
     sgr_bg(out, bg);
     sgr_fg(out, t->border);
     str_puts(out, "\xe2\x94\x82");
 
-    path_shorten(dir, path_w, shortpath, sizeof(shortpath));
-    draw_file_text(out, shortpath, strlen(shortpath), path_w, true, -1,
-                   "", bg, fg);
+    snprintf(label, sizeof(label), "%c %s%s", idx == active_fi ? '>' : ' ',
+             base, b && buf_is_dirty(b) ? "*" : "");
+    draw_file_text(out, label, strlen(label), name_w, true, 2,
+                   a->file_filter, bg, fg);
     sgr_reset(out);
 }
 
@@ -1654,6 +1654,8 @@ static void draw_hint(App *a, Str *out)
     hint = " DEFINITIONS  Up/Down preview  Enter preview  Esc close ";
     else if (a->defs_active && a->focus == FOCUS_EDITOR)
     hint = " DEFINITIONS  Tab focuses list  Esc closes  F1 help ";
+    else if (a->build_config_changed)
+    hint = " BUILD CONFIG CHANGED  press F5 to rebuild the index ";
     else if (a->focus == FOCUS_OUTLINE)
     hint = " OUTLINE  Up/Down select  Enter jumps  Tab focus  Esc editor  F1 help ";
     else if (a->focus == FOCUS_PROJECT)

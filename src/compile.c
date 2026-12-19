@@ -1,5 +1,6 @@
 #include "compile.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
@@ -228,8 +229,8 @@ static char *project_output_name(const char *root)
     return name;
 }
 
-bool compile_plan_make(const char *root, const char *make_program,
-CompilePlan *plan, char **err)
+bool compile_plan_make_ex(const char *root, const char *make_program,
+                          bool trace, CompilePlan *plan, char **err)
 {
     char **argv = NULL;
     size_t argc = 0;
@@ -243,12 +244,63 @@ CompilePlan *plan, char **err)
         return false;
     }
     argv_push(&argv, &argc, make_program);
+    if (trace)
+        argv_push(&argv, &argc, "--trace");
     argv_push(&argv, &argc, "-C");
     argv_push(&argv, &argc, root);
     plan_push_argv(plan, argv, argc);
     plan->uses_make = true;
     clear_err(err);
     return true;
+}
+
+bool compile_plan_make(const char *root, const char *make_program,
+                       CompilePlan *plan, char **err)
+{
+    return compile_plan_make_ex(root, make_program, false, plan, err);
+}
+
+bool compile_make_supports_trace(const char *make_program)
+{
+#ifdef _WIN32
+    (void)make_program;
+    return false;
+#else
+    CompileProcess p;
+    Str out;
+    char *argv[4];
+    bool ok = false;
+    int spins;
+
+    if (!make_program || !*make_program)
+        return false;
+    argv[0] = (char *)make_program;
+    argv[1] = "--trace";
+    argv[2] = "--version";
+    argv[3] = NULL;
+    str_init(&out);
+    if (!compile_process_start(&p, NULL, argv, NULL)) {
+        str_free(&out);
+        return false;
+    }
+    for (spins = 0; spins < 200; spins++) {
+        int r = compile_process_poll(&p, &out);
+
+        if (r <= 0) {
+            ok = r == 0 && p.exit_code == 0;
+            break;
+        }
+        {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 10 * 1000 * 1000;
+            nanosleep(&ts, NULL);
+        }
+    }
+    compile_process_close(&p);
+    str_free(&out);
+    return ok;
+#endif
 }
 
 bool compile_plan_direct(const char *root, const char *const *rels,
@@ -372,7 +424,9 @@ size_t count, CompilePlan *plan, char **err)
             "make not found in PATH (required by the project Makefile)");
             return false;
         }
-        ok = compile_plan_make(root, make, plan, err);
+        ok = compile_plan_make_ex(root, make,
+                                  compile_make_supports_trace(make),
+                                  plan, err);
         free(make);
         return ok;
     }
@@ -830,4 +884,190 @@ void compile_sanitize_append(Str *out, const char *data, size_t len)
             }
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Build macro capture                                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *name;
+    char *value;
+    unsigned char state; /* 0 = undefined, 1 = defined, 2 = conflict */
+} ParsedMacro;
+
+static char *shell_word(const char *line, size_t len, size_t *pos)
+{
+    Str out;
+    size_t i = *pos;
+    bool started = false;
+
+    str_init(&out);
+    while (i < len && !isspace((unsigned char)line[i])) {
+        unsigned char c = (unsigned char)line[i];
+
+        started = true;
+        if (c == '\'') {
+            i++;
+            while (i < len && line[i] != '\'')
+                str_putc(&out, line[i++]);
+            if (i < len)
+                i++;
+        } else if (c == '"') {
+            i++;
+            while (i < len && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < len)
+                    i++;
+                str_putc(&out, line[i++]);
+            }
+            if (i < len)
+                i++;
+        } else if (c == '\\' && i + 1 < len) {
+            i++;
+            str_putc(&out, line[i++]);
+        } else {
+            str_putc(&out, line[i++]);
+        }
+    }
+    *pos = i;
+    if (!started) {
+        str_free(&out);
+        return NULL;
+    }
+    if (!out.data)
+        out.data = xstrdup("");
+    return out.data;
+}
+
+static ParsedMacro *parsed_find(ParsedMacro *items, size_t count,
+                                const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        if (strcmp(items[i].name, name) == 0)
+            return &items[i];
+    }
+    return NULL;
+}
+
+static void parsed_add(ParsedMacro **items, size_t *count, size_t *cap,
+                       const char *spec, bool defined)
+{
+    const char *eq = strchr(spec, '=');
+    size_t name_len = eq ? (size_t)(eq - spec) : strlen(spec);
+    char *name;
+    char *value;
+    ParsedMacro *m;
+
+    if (name_len == 0)
+        return;
+    name = xstrndup(spec, name_len);
+    value = defined && eq ? xstrdup(eq + 1) : NULL;
+    m = parsed_find(*items, *count, name);
+    if (!m) {
+        if (*count == *cap) {
+            *cap = *cap ? *cap * 2 : 16;
+            *items = xrealloc(*items, *cap * sizeof(**items));
+        }
+        m = &(*items)[(*count)++];
+        m->name = name;
+        m->value = value;
+        m->state = defined ? 1 : 0;
+        return;
+    }
+    free(name);
+    if (m->state == 2 || m->state != (defined ? 1 : 0)) {
+        m->state = 2;
+        free(m->value);
+        m->value = NULL;
+        free(value);
+        return;
+    }
+    if (!defined) {
+        free(value);
+        return;
+    }
+    if ((m->value == NULL) != (value == NULL) ||
+        (m->value && strcmp(m->value, value) != 0)) {
+        m->state = 2;
+        free(m->value);
+        m->value = NULL;
+        free(value);
+        return;
+    }
+    free(value);
+}
+
+void compile_parse_macros(const char *log, StrList *defines, StrList *undefs,
+                          StrList *unknowns)
+{
+    const char *p = log;
+    ParsedMacro *items = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    if (!log)
+        return;
+    while (*p) {
+        const char *line_end = strchr(p, '\n');
+        size_t len = line_end ? (size_t)(line_end - p) : strlen(p);
+        size_t pos = 0;
+
+        while (pos < len) {
+            char *word;
+
+            while (pos < len && isspace((unsigned char)p[pos]))
+                pos++;
+            if (pos >= len)
+                break;
+            word = shell_word(p, len, &pos);
+            if (!word)
+                break;
+            if (strcmp(word, "-D") == 0 || strcmp(word, "-U") == 0) {
+                bool defined = word[1] == 'D';
+
+                free(word);
+                while (pos < len && isspace((unsigned char)p[pos]))
+                    pos++;
+                word = shell_word(p, len, &pos);
+                if (word) {
+                    if (*word)
+                        parsed_add(&items, &count, &cap, word, defined);
+                    free(word);
+                }
+                continue;
+            }
+            if (word[0] == '-' && (word[1] == 'D' || word[1] == 'U') &&
+                word[2] != '\0')
+                parsed_add(&items, &count, &cap, word + 2, word[1] == 'D');
+            free(word);
+        }
+        p = line_end ? line_end + 1 : p + len;
+    }
+
+    for (i = 0; i < count; i++) {
+        ParsedMacro *m = &items[i];
+        if (m->state == 2) {
+            if (unknowns)
+                strlist_push(unknowns, m->name);
+        } else if (m->state == 1) {
+            if (defines) {
+                if (m->value) {
+                    char *entry = xasprintf("%s=%s", m->name, m->value);
+
+                    strlist_push(defines, entry);
+                    free(entry);
+                } else {
+                    strlist_push(defines, m->name);
+                }
+            }
+        } else if (undefs) {
+            strlist_push(undefs, m->name);
+        }
+        free(m->name);
+        free(m->value);
+    }
+    free(items);
 }
