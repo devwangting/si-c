@@ -214,6 +214,16 @@ int main(int argc, char **argv)
         app_render(&a);
     }
     {
+        a.relations_large_prompt = true;
+        a.relations_pending = false;
+        key(&a, KEY_ALT_CHAR, "r");
+        check(!a.relations_large_prompt,
+              "large project prompt accepts Alt+R");
+        check(a.relations_pending,
+              "Alt+R queues the relation rebuild");
+        a.relations_pending = false;
+    }
+    {
         char *rerr = NULL;
         check(project_build_relations(&a.project, NULL, NULL, &rerr),
               "UI builds relation tables");
@@ -841,6 +851,37 @@ int main(int argc, char **argv)
         check(saw_ref, "call flow marks registered callback as [ref]");
         check(saw_signal, "call flow shows registering function");
         app_render(&a); /* exercise reference caller rendering */
+    }
+    {
+        BufMatch hm;
+        size_t vi;
+        bool saw_ref = false;
+        bool saw_table = false;
+        bool found = buf_find(b, "demo_handler_alpha", 0, true, false, &hm);
+        /* Skip the prototype and the table entry to reach the definition. */
+        found = found && buf_find(b, "demo_handler_alpha", hm.pos + hm.len,
+                                   true, false, &hm);
+        found = found && buf_find(b, "demo_handler_alpha", hm.pos + hm.len,
+                                   true, false, &hm);
+        check(found, "find file-scope table handler definition");
+        if (found) {
+            b->cursor = (int)hm.pos + 3;
+            app_update_info(&a);
+            app_show_context(&a);
+            check(a.view.kind == VIEW_CONTEXT &&
+                      strstr(a.view.title, "demo_handler_alpha") != NULL,
+                  "file-scope table handler call flow");
+            for (vi = 0; vi < a.view.count; vi++) {
+                const char *label = a.view.items[vi].label;
+                if (strstr(label, "[ref]") != NULL)
+                    saw_ref = true;
+                if (strstr(label, "demo_table") != NULL)
+                    saw_table = true;
+            }
+            check(saw_ref, "file-scope table edge is marked [ref]");
+            check(saw_table, "file-scope table edge names the table");
+            app_render(&a); /* exercise file-scope reference rendering */
+        }
     }
 
     len_before = b->len;

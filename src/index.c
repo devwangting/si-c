@@ -170,8 +170,11 @@ static void lex_skip_string(Lexer *lx, int *i, char quote)
     (*i)++;
     while (*i < n) {
         if (s[*i] == '\\') {
-            if (*i + 1 < n && s[*i + 1] == '\n') {
-                (*i) += 2;
+            int next = *i + 1;
+            if (next < n && s[next] == '\r')
+            next++;
+            if (next < n && s[next] == '\n') {
+                *i = next + 1;
                 lx->line++;
                 lx->line_start = *i;
             } else {
@@ -186,6 +189,8 @@ static void lex_skip_string(Lexer *lx, int *i, char quote)
         if (s[*i] == '\n') {
             lx->line++;
             lx->line_start = *i + 1;
+            /* A literal cannot span a newline without a backslash. */
+            return;
         }
         (*i)++;
     }
@@ -242,14 +247,54 @@ static void lex_source(const char *src, int len, Lexer *lx)
             int line = lx->line;
             int ls = lx->line_start;
             while (i < len) {
-                if (src[i] == '\\' && i + 1 < len && src[i + 1] == '\n') {
-                    i += 2;
-                    lx->line++;
-                    lx->line_start = i;
-                    continue;
+                if (src[i] == '\\') {
+                    int next = i + 1;
+                    if (next < len && src[next] == '\r')
+                    next++;
+                    if (next < len && src[next] == '\n') {
+                        i = next + 1;
+                        lx->line++;
+                        lx->line_start = i;
+                        continue;
+                    }
                 }
                 if (src[i] == '\n')
                 break;
+                if (src[i] == '"' || src[i] == '\'') {
+                    lex_skip_string(lx, &i, src[i]);
+                    continue;
+                }
+                if (src[i] == '/' && i + 1 < len && src[i + 1] == '/') {
+                    while (i < len && src[i] != '\n')
+                    i++;
+                    break;
+                }
+                if (src[i] == '/' && i + 1 < len && src[i + 1] == '*') {
+                    int comment = i;
+                    int j = i + 2;
+                    int close = -1;
+                    while (j + 1 < len) {
+                        if (src[j] == '*' && src[j + 1] == '/') {
+                            close = j;
+                            break;
+                        }
+                        j++;
+                    }
+                    if (close < 0)
+                    break;
+                    /*
+                    * A block comment may start in a directive and span
+                    * several lines.  The directive itself ends at the
+                    * newline inside the comment, so stop the preproc
+                    * token before the opener and let the outer loop skip
+                    * the comment (which keeps the line counter correct).
+                    */
+                    if (memchr(src + comment, '\n',
+                    (size_t)(close - comment)) != NULL)
+                    break;
+                    i = close + 2;
+                    continue;
+                }
                 i++;
             }
             lex_push(lx, TK_PREPROC, start, i, line, ls);
@@ -287,6 +332,12 @@ static void lex_source(const char *src, int len, Lexer *lx)
             lx->line_start);
             continue;
         }
+        if (c == ':' && i + 1 < len && src[i + 1] == ':') {
+            bol = false;
+            lex_push(lx, TK_PUNCT, i, i + 2, lx->line, lx->line_start);
+            i += 2;
+            continue;
+        }
         bol = false;
         lex_push(lx, TK_PUNCT, i, i + 1, lx->line, lx->line_start);
         i++;
@@ -318,13 +369,15 @@ typedef struct {
     int *match;       /* matching braces */
     int *depth;       /* brace depth before token */
     int *brace_scope; /* scope kind at '{' token, 0 if plain block */
+    unsigned char *kr_decl; /* K&R parameter declaration token */
 } Parser;
 
 static bool tok_is(const Parser *ps, int i, char c)
 {
     if (i < 0 || i >= ps->n)
     return false;
-    return ps->t[i].kind == TK_PUNCT && ps->src[ps->t[i].start] == c;
+    return ps->t[i].kind == TK_PUNCT && ps->t[i].len == 1 &&
+    ps->src[ps->t[i].start] == c;
 }
 
 static bool tok_kind(const Parser *ps, int i, TokKind k)
@@ -346,18 +399,42 @@ static bool tok_ident(const Parser *ps, int i)
     return tok_kind(ps, i, TK_IDENT);
 }
 
+static bool rel_is_cpp(const char *rel);
+
+static bool parser_is_cpp(const Parser *ps)
+{
+    if (!ps->proj || ps->file_index < 0 ||
+    (size_t)ps->file_index >= ps->proj->file_count)
+    return false;
+    return rel_is_cpp(ps->proj->files[ps->file_index].rel);
+}
+
 static bool is_reserved_name(const Parser *ps, int i)
 {
-    static const char *const reserved[] = {
+    static const char *const common[] = {
         "if", "else", "while", "for", "switch", "case", "do", "return",
-        "sizeof", "alignof", "decltype", "static_assert", "noexcept",
-        "throw", "catch", "typeof", "__typeof__", "__attribute__",
-        "__declspec", "alignas", "requires", "operator", "new", "delete",
-        "and", "or", "not"
+        "sizeof", "alignof", "static_assert", "typeof", "__typeof__",
+        "__attribute__", "__attribute", "__declspec", "alignas",
+        "asm", "__asm__", "__asm", "_asm", "__volatile__", "__volatile",
+        "void", "char", "short", "int", "long", "float", "double",
+        "signed", "unsigned", "bool", "_Bool", "_Complex",
+        "__aligned", "__aligned__", "__printf", "__printf__",
+        "__scanf", "__scanf__", "__deprecated", "__section",
+        "__packed", "__used", "__maybe_unused"
+    };
+    static const char *const cpp_only[] = {
+        "decltype", "noexcept", "throw", "catch", "requires", "operator",
+        "new", "delete", "and", "or", "not"
     };
     size_t k;
-    for (k = 0; k < SI_ARRAY_LEN(reserved); k++) {
-        if (tok_text(ps, i, reserved[k]))
+    for (k = 0; k < SI_ARRAY_LEN(common); k++) {
+        if (tok_text(ps, i, common[k]))
+        return true;
+    }
+    if (!parser_is_cpp(ps))
+    return false;
+    for (k = 0; k < SI_ARRAY_LEN(cpp_only); k++) {
+        if (tok_text(ps, i, cpp_only[k]))
         return true;
     }
     return false;
@@ -570,6 +647,8 @@ int sig_start, int sig_end, int end_line)
             need_space = true;
             else if (prev_word && cur_word)
             need_space = true;
+            else if (prev == ')' && cur_word)
+            need_space = true;
             else if ((first == '*' || first == '&') && prev_word)
             need_space = true;
             else if (first == '{' || first == '}' || first == ';')
@@ -599,6 +678,20 @@ static int matching_brace(const Parser *ps, int open)
     return ps->match[open];
 }
 
+static int find_close_paren(const Parser *ps, int open)
+{
+    int depth = 0;
+    int i;
+
+    for (i = open; i >= 0 && i < ps->n; i++) {
+        if (tok_is(ps, i, '('))
+            depth++;
+        else if (tok_is(ps, i, ')') && --depth == 0)
+            return i;
+    }
+    return -1;
+}
+
 static int find_open_paren(const Parser *ps, int close)
 {
     int depth = 0;
@@ -618,7 +711,100 @@ static int find_open_paren(const Parser *ps, int close)
 static bool is_scope_aggregate(int scope)
 {
     return scope == SYM_STRUCT || scope == SYM_UNION || scope == SYM_CLASS ||
-    scope == SYM_NAMESPACE || scope == SCOPE_EXTERN;
+    scope == SYM_NAMESPACE;
+}
+
+/*
+* Macro invocations are conventionally upper case.  A function name can be
+* upper case too, so only use this to reject candidates in macro-like
+* positions (no return type before them, or a chained macro after them).
+*/
+static bool tok_all_upper(const Parser *ps, int i)
+{
+    const char *s = ps->src + ps->t[i].start;
+    int n = ps->t[i].len;
+    bool letter = false;
+    int k;
+
+    for (k = 0; k < n; k++) {
+        unsigned char c = (unsigned char)s[k];
+        if (c >= 'a' && c <= 'z')
+        return false;
+        if (c >= 'A' && c <= 'Z')
+        letter = true;
+    }
+    return letter;
+}
+
+static bool name_has_type_prefix(const Parser *ps, int name)
+{
+    if (name <= 0)
+    return false;
+    return !(tok_is(ps, name - 1, ';') || tok_is(ps, name - 1, '{') ||
+             tok_is(ps, name - 1, '}') || tok_is(ps, name - 1, ':') ||
+             tok_text(ps, name - 1, "::") ||
+             tok_is(ps, name - 1, ')') || tok_is(ps, name - 1, ']') ||
+             tok_kind(ps, name - 1, TK_PREPROC));
+}
+
+/*
+ * Declaration specifiers and qualifiers may precede a mixed-case
+ * return-type macro:
+ *   static ElfW(Addr) obj_symbol_final_value(struct obj_file *f, ...)
+ * The macro group is not at the start of the statement, but it is still
+ * part of the return type when everything before it is a specifier.
+ */
+static bool declaration_specifier(const Parser *ps, int i)
+{
+    static const char *const specs[] = {
+        "static", "extern", "const", "volatile", "inline", "register",
+        "auto", "_Thread_local", "__thread", "signed", "unsigned", "long",
+        "short", "struct", "union", "enum", "restrict", "__restrict",
+        "__restrict__", "_Atomic", "__extension__", "__inline", "__inline__"
+    };
+    size_t k;
+
+    for (k = 0; k < SI_ARRAY_LEN(specs); k++) {
+        if (tok_text(ps, i, specs[k]))
+            return true;
+    }
+    return false;
+}
+
+static bool signature_type_token(const Parser *ps, int i);
+
+static bool declaration_prefix_boundary(const Parser *ps, int i)
+{
+    while (i >= 0 && declaration_specifier(ps, i))
+        i--;
+    return i < 0 || tok_is(ps, i, ';') || tok_is(ps, i, '}') ||
+           tok_is(ps, i, '{') || tok_is(ps, i, ':') ||
+           tok_kind(ps, i, TK_PREPROC);
+}
+
+static bool tok_double_underscore(const Parser *ps, int i)
+{
+    return i >= 0 && i < ps->n && ps->t[i].len >= 2 &&
+           ps->src[ps->t[i].start] == '_' &&
+           ps->src[ps->t[i].start + 1] == '_';
+}
+
+/*
+ * Sparse annotations sit between the return type and the name:
+ *   static void __acquires(agg_queue) f(...)
+ * The declaration boundary is before the type words, not immediately
+ * before the group.  Relax the boundary only for annotation-style (__)
+ * names: without that restriction `int g(int x) attr(1) {}` would treat
+ * g's parameter list as a return-type macro and index attr as a function.
+ */
+static bool declaration_prefix_after_type_boundary(const Parser *ps, int i)
+{
+    while (i >= 0 &&
+           (declaration_specifier(ps, i) || signature_type_token(ps, i)))
+        i--;
+    return i < 0 || tok_is(ps, i, ';') || tok_is(ps, i, '}') ||
+           tok_is(ps, i, '{') || tok_is(ps, i, ':') ||
+           tok_kind(ps, i, TK_PREPROC);
 }
 
 static void parse_macro(Parser *ps, int idx)
@@ -649,9 +835,14 @@ static void parse_macro(Parser *ps, int idx)
 
     str_init(&sig);
     for (i = ps->t[idx].start; i < end; i++) {
-        if (s[i] == '\\' && i + 1 < end && s[i + 1] == '\n') {
-            i++;
-            continue;
+        if (s[i] == '\\') {
+            int next = i + 1;
+            if (next < end && s[next] == '\r')
+            next++;
+            if (next < end && s[next] == '\n') {
+                i = next;
+                continue;
+            }
         }
         if (isspace((unsigned char)s[i])) {
             if (sig.len > 0 && sig.data[sig.len - 1] != ' ')
@@ -860,12 +1051,77 @@ static void parse_typedefs(Parser *ps)
             continue;
         }
 
-        /* Function pointer typedef: typedef int (*cb)(int); */
-        for (j = i + 1; j + 3 < semi; j++) {
-            if (tok_is(ps, j, '(') && tok_is(ps, j + 1, '*') &&
-            tok_ident(ps, j + 2) && tok_is(ps, j + 3, ')'))
-            {
-                alias = j + 2;
+        /* Function pointer typedef: typedef int (*cb)(int);
+         * A calling-convention macro may sit before the star:
+         * typedef int (CALLBACK *cb)(int); */
+        for (j = i + 1; j + 2 < semi; j++) {
+            int star;
+            int name;
+            int after;
+            if (ps->depth[j] != depth)
+                continue;
+            if (!tok_is(ps, j, '('))
+                continue;
+            star = j + 1;
+            if (tok_ident(ps, star) && tok_is(ps, star + 1, '*'))
+                star++;
+            if (!tok_is(ps, star, '*') || !tok_ident(ps, star + 1))
+                continue;
+            name = star + 1;
+            after = star + 2;
+            if (tok_is(ps, after, '[')) {
+                int brackets = 1;
+                after++;
+                while (after < semi && brackets > 0) {
+                    if (tok_is(ps, after, '['))
+                        brackets++;
+                    else if (tok_is(ps, after, ']'))
+                        brackets--;
+                    after++;
+                }
+            }
+            if (!tok_is(ps, after, ')'))
+                continue;
+            after++;
+            if (tok_ident(ps, after) && tok_is(ps, after + 1, '('))
+                after++; /* parameter-list macro such as OF(...) */
+            if (!tok_is(ps, after, '('))
+                continue;
+            alias = name;
+            break;
+        }
+        /* Parenthesized function type: typedef int (fn)(void); */
+        if (alias < 0) {
+            for (j = i + 1; j + 3 < semi; j++) {
+                if (ps->depth[j] != depth)
+                    continue;
+                if (tok_is(ps, j, '(') && tok_ident(ps, j + 1) &&
+                tok_is(ps, j + 2, ')') && tok_is(ps, j + 3, '('))
+                {
+                    alias = j + 1;
+                    break;
+                }
+            }
+        }
+        /* Direct function type: typedef int fn(void); */
+        if (alias < 0) {
+            for (j = i + 1; j < semi; j++) {
+                int prev;
+                if (ps->depth[j] != depth)
+                    continue;
+                if (!tok_is(ps, j, '('))
+                    continue;
+                prev = j - 1;
+                while (prev > i && (tok_is(ps, prev, '*') ||
+                tok_is(ps, prev, '&')))
+                prev--;
+                if (tok_ident(ps, prev) &&
+                !signature_type_token(ps, prev) &&
+                !tok_text(ps, prev, "struct") &&
+                !tok_text(ps, prev, "union") &&
+                !tok_text(ps, prev, "enum") &&
+                !tok_text(ps, prev, "class"))
+                    alias = prev;
                 break;
             }
         }
@@ -884,6 +1140,27 @@ static void parse_typedefs(Parser *ps)
     }
 }
 
+static bool signature_type_token(const Parser *ps, int i)
+{
+    static const char *const words[] = {
+        "const", "volatile", "restrict", "__restrict", "__restrict__",
+        "static", "extern", "register", "inline", "__inline", "__inline__",
+        "auto", "signed", "unsigned", "short", "long", "int", "char",
+        "float", "double", "void", "bool", "_Bool", "_Complex",
+        "struct", "union", "enum", "class", "typename",
+        "size_t", "ssize_t", "ptrdiff_t", "wchar_t"
+    };
+    size_t k;
+
+    for (k = 0; k < SI_ARRAY_LEN(words); k++) {
+        if (tok_text(ps, i, words[k]))
+            return true;
+    }
+    return false;
+}
+
+static bool preproc_is(const Parser *ps, int i, const char *word);
+
 static bool signature_prefix(Parser *ps, int name, bool in_aggregate,
 int *start_out)
 {
@@ -892,21 +1169,169 @@ int *start_out)
     bool seen_equal = false;
     int steps = 0;
 
-    if (i >= 0 && (tok_is(ps, i, ')') || tok_is(ps, i, ']')))
+    if (i >= 0 && tok_is(ps, i, ']'))
     return false;
     while (i >= 0 && steps < 60) {
-        if (tok_is(ps, i, ';') || tok_is(ps, i, '{') || tok_is(ps, i, '}') ||
-        tok_kind(ps, i, TK_PREPROC))
+        if (tok_is(ps, i, ';') || tok_is(ps, i, '{') || tok_is(ps, i, '}'))
         break;
+        if (tok_kind(ps, i, TK_PREPROC)) {
+            /*
+             * Conditional calling-convention qualifiers split the return
+             * type and the name:
+             *   void **
+             *   #ifdef __BORLANDC__
+             *   __stdcall
+             *   #else
+             *   __cdecl
+             *   #endif
+             *   OPENSSL_Applink(void)
+             * Skip conditional directives while scanning the prefix.
+             */
+            if (preproc_is(ps, i, "if") || preproc_is(ps, i, "ifdef") ||
+                preproc_is(ps, i, "ifndef") || preproc_is(ps, i, "else") ||
+                preproc_is(ps, i, "elif") || preproc_is(ps, i, "endif")) {
+                i--;
+                steps++;
+                continue;
+            }
+            break;
+        }
+        if (tok_is(ps, i, ')')) {
+            /*
+            * Return-type macros wrap the type in a call:
+            *   U14API(short) U14TypeOf1401(short hand)
+            *   DLLEXPORT(int) foo(void)
+            * Skip the balanced argument list and keep scanning; the
+            * identifier before it is part of the declaration prefix.
+            */
+            int depth = 0;
+            int j = i;
+            for (; j >= 0; j--) {
+                if (tok_is(ps, j, ')'))
+                depth++;
+                else if (tok_is(ps, j, '(') && --depth == 0)
+                break;
+            }
+            if (j <= 0 || !tok_ident(ps, j - 1))
+            return false;
+            /*
+             * Lower-case groups in this position are usually a preceding
+             * declarator or an attribute:
+             *   static int foo(void) __releases(lock)
+             * A return-type macro is conventionally upper case
+             * (U14API(short), DEMO_API(int)), but real headers also use
+             * lower-case annotations at the start of a declaration:
+             *   __apicdebuginit(void) print_APIC_field(int base)
+             * Accept the group when its name starts a statement and it is
+             * immediately followed by the candidate name; otherwise treat
+             * it as an attribute and keep the signature after it.
+             */
+            if (!tok_all_upper(ps, j - 1)) {
+                bool at_boundary = j <= 1 ||
+                    declaration_prefix_boundary(ps, j - 2);
+                /*
+                 * `static void __acquires(lock) f(...)`: the sparse
+                 * annotation follows the return type, so the statement
+                 * boundary lies before the type words.  Restrict the
+                 * relaxed form to __ names; otherwise a preceding
+                 * lowercase function's parameter list would look like a
+                 * return-type macro.
+                 */
+                if (!at_boundary && i == name - 1 &&
+                    tok_double_underscore(ps, j - 1))
+                    at_boundary =
+                        declaration_prefix_after_type_boundary(ps, j - 2);
+                if (!at_boundary || i != name - 1)
+                    break;
+            }
+            /*
+             * A macro statement without a trailing ';' can precede a
+             * declaration:
+             *   libc_hidden_def(herror)
+             *   const char *hstrerror(int err)
+             * The group is not a return-type macro when a type token
+             * follows it; start the signature after the group instead of
+             * swallowing the group and the real declaration.
+             */
+            if (i + 1 < ps->n && tok_ident(ps, i + 1) &&
+                signature_type_token(ps, i + 1))
+                break;
+            has_prefix = true;
+            steps += i - j + 1;
+            i = j - 2;
+            continue;
+        }
         if (tok_is(ps, i, '='))
         seen_equal = true;
-        if (tok_is(ps, i, ':')) {
-            if (i > 0 && tok_is(ps, i - 1, ':')) {
+        if (tok_text(ps, i, "namespace"))
+            return false;
+        if (tok_is(ps, i, '>')) {
+            /*
+             * Skip a complete template parameter list instead of
+             * scanning its default arguments.  Those defaults contain
+             * '=' and template-id qualifiers:
+             *   template<class T = int>
+             *   template<class T, class R = typename Pick<T>::type>
+             * Treating the '=' as an initializer rejected the real
+             * function declaration.
+             */
+            int depth = 0;
+            int j = i;
+            for (; j >= 0; j--) {
+                if (tok_is(ps, j, '>'))
+                    depth++;
+                else if (tok_is(ps, j, '<') && --depth == 0)
+                    break;
+            }
+            if (j > 0 && tok_text(ps, j - 1, "template")) {
+                has_prefix = true;
+                steps += i - j + 3;
+                i = j - 2;
+                continue;
+            }
+        }
+        if (tok_text(ps, i, "::")) {
+            /*
+             * The lexer keeps '::' as one token.  It is a scope
+             * qualifier, not the start of a bit-field or label; keep the
+             * qualified name in the signature and continue to the
+             * enclosing prefix.
+             */
+            if (i > 1 && tok_is(ps, i - 1, '>')) {
+                /*
+                 * A template-qualified definition puts a template
+                 * argument list before the scope token:
+                 *   template<class T>
+                 *   void Box<T>::
+                 *   clear() { ... }
+                 * Step over the balanced argument list so the prefix
+                 * scan reaches the return type instead of stopping at
+                 * '>'.
+                 */
+                int depth = 0;
+                int j = i - 1;
+                for (; j >= 0; j--) {
+                    if (tok_is(ps, j, '>'))
+                        depth++;
+                    else if (tok_is(ps, j, '<') && --depth == 0)
+                        break;
+                }
+                if (j < 0)
+                    break;
+                has_prefix = true;
+                steps += i - j + 1;
+                i = j - 1;
+                continue;
+            }
+            if (i > 0 && tok_ident(ps, i - 1)) {
                 i -= 2;
                 has_prefix = true;
                 steps += 2;
                 continue;
             }
+            break;
+        }
+        if (tok_is(ps, i, ':')) {
             break;
         }
         if (tok_ident(ps, i) || tok_is(ps, i, '*') || tok_is(ps, i, '&') ||
@@ -918,6 +1343,15 @@ int *start_out)
         steps++;
     }
     *start_out = i + 1;
+    /*
+     * Skipping a conditional directive while scanning backwards must not
+     * pull a preceding "#endif" into the signature:
+     *   #endif
+     *   static int foo(void)
+     * Start after the directive run instead.
+     */
+    while (*start_out < name && tok_kind(ps, *start_out, TK_PREPROC))
+        (*start_out)++;
     if (seen_equal)
     return false;
     if (!has_prefix && !in_aggregate)
@@ -926,19 +1360,426 @@ int *start_out)
 }
 
 static bool preproc_is(const Parser *ps, int i, const char *word);
+static bool preproc_condition_zero(const Parser *ps, int i);
+static bool starts_function_declarator(const Parser *ps, int open);
+
+static bool starts_new_declaration(const Parser *ps, int i)
+{
+    static const char *const words[] = {
+        "void", "char", "short", "int", "long", "float", "double",
+        "signed", "unsigned", "bool", "_Bool", "_Complex",
+        "struct", "union", "enum", "class", "typename",
+        "static", "extern", "register", "inline", "auto",
+        "size_t", "ssize_t", "ptrdiff_t", "wchar_t"
+    };
+    size_t k;
+
+    for (k = 0; k < SI_ARRAY_LEN(words); k++) {
+        if (tok_text(ps, i, words[k]))
+            return true;
+    }
+    return false;
+}
+
+static bool followed_by_declaration(const Parser *ps, int start)
+{
+    int i;
+
+    if (start >= ps->n || !starts_new_declaration(ps, start))
+        return false;
+    for (i = start + 1; i < ps->n && i < start + 180; i++) {
+        if (tok_is(ps, i, '('))
+            return true;
+        if (tok_is(ps, i, ';') || tok_is(ps, i, '{') ||
+            tok_is(ps, i, '}') || tok_is(ps, i, '='))
+            return false;
+    }
+    return false;
+}
+
+/*
+ * A macro invocation at file scope may be followed by the real
+ * declaration:
+ *   IMPLEMENT_LHASH_COMP_FN(engine_pile_cmp, const ENGINE_PILE *)
+ *   static int int_table_check(ENGINE_TABLE **t, int create)
+ *   IF_DESKTOP(long long) int FAST_FUNC bz_write(...)
+ * The macro's parenthesis is not a function parameter list.  Recognize a
+ * declaration prefix after the parenthesis (type tokens, an upper-case
+ * annotation macro, then "name(") and reject the macro candidate.
+ *
+ * A real K&R definition puts parameter declarations after its parameter
+ * list instead:
+ *   int foo(a)
+ *   int a;
+ *   { ... }
+ * Those declarations end in ';' before the body and are not matched.
+ */
+/*
+ * A K&R definition puts its parameter declarations between the
+ * parameter list and the body:
+ *   int foo(a)
+ *   int a;
+ *   { ... }
+ * When an identifier after the parameter list is followed by ';', the
+ * declaration may end in such a body.  A '(' before the '{' means the
+ * semicolon ended a prototype or a macro prefix instead.
+ */
+/*
+ * Annotation macros follow a declarator: `void (*done) __P((void *));`,
+ * `int f(...) __THROW;`.  A name that merely starts with `__` and follows
+ * a type is a new function declarator (`__strtol(...)`), not an annotation.
+ */
+static bool annotation_after_declarator(const Parser *ps, int name)
+{
+    const char *nm;
+    int nl;
+
+    if (name <= 0)
+        return false;
+    if (!tok_is(ps, name - 1, ')') && !tok_is(ps, name - 1, ']'))
+        return false;
+    nm = ps->src + ps->t[name].start;
+    nl = ps->t[name].len;
+    return tok_all_upper(ps, name) ||
+           (nl >= 2 && nm[0] == '_' && nm[1] == '_');
+}
+
+static bool body_follows_semicolon(const Parser *ps, int semi)
+{
+    int j = semi + 1;
+    int steps = 0;
+    bool type_definition = false;
+
+    while (j >= 0 && j < ps->n && steps < 80) {
+        if (tok_kind(ps, j, TK_PREPROC)) {
+            j++;
+            steps++;
+            continue;
+        }
+        if (tok_is(ps, j, '{'))
+            return !type_definition;
+        if (tok_is(ps, j, '(')) {
+            /*
+             * K&R parameter declarations may contain a function pointer
+             * wrapped in an annotation macro:
+             *   int (*done) __P((void *));
+             * Skip the balanced group.  A new function declarator before
+             * the body means the semicolon ended a prototype or a macro
+             * prefix instead.
+             */
+            if (starts_function_declarator(ps, j) &&
+                !annotation_after_declarator(ps, j - 1))
+                return false;
+            {
+                int close = find_close_paren(ps, j);
+                if (close > j) {
+                    j = close + 1;
+                    steps += 2;
+                    continue;
+                }
+            }
+            return false;
+        }
+        if (tok_is(ps, j, '}') || tok_is(ps, j, '='))
+            return false;
+        if (tok_text(ps, j, "struct") || tok_text(ps, j, "union") ||
+            tok_text(ps, j, "enum") || tok_text(ps, j, "typedef"))
+            type_definition = true;
+        if (tok_is(ps, j, ';'))
+            type_definition = false;
+        j++;
+        steps++;
+    }
+    return false;
+}
+
+/*
+ * A K&R parameter declaration may continue past an array declarator or a
+ * function pointer and end at a later ';':
+ *   void f(hash, other)
+ *   unsigned char hash[], *other;
+ *   { ... }
+ * Find the declaration's terminator, skipping balanced groups, then check
+ * whether a body follows.  Without a body the candidate is a normal
+ * prototype followed by a prefixed declarator.
+ */
+static bool kr_declaration_has_body(const Parser *ps, int start)
+{
+    int j = start;
+    int steps = 0;
+
+    while (j >= 0 && j < ps->n && steps < 120) {
+        if (tok_kind(ps, j, TK_PREPROC)) {
+            j++;
+            steps++;
+            continue;
+        }
+        if (tok_is(ps, j, '(')) {
+            int close;
+            if (starts_function_declarator(ps, j) &&
+                !annotation_after_declarator(ps, j - 1))
+                return false;   /* a new function declarator follows */
+            close = find_close_paren(ps, j);
+            if (close <= j)
+                return false;
+            j = close + 1;
+            steps += 2;
+            continue;
+        }
+        if (tok_is(ps, j, '[')) {
+            int depth = 0;
+            while (j < ps->n && steps < 120) {
+                if (tok_is(ps, j, '[')) {
+                    depth++;
+                } else if (tok_is(ps, j, ']')) {
+                    depth--;
+                    if (depth == 0) {
+                        j++;
+                        steps++;
+                        break;
+                    }
+                }
+                j++;
+                steps++;
+            }
+            continue;
+        }
+        if (tok_is(ps, j, ';'))
+            return body_follows_semicolon(ps, j);
+        if (tok_is(ps, j, '{') || tok_is(ps, j, '}') ||
+            tok_is(ps, j, '='))
+            return false;
+        j++;
+        steps++;
+    }
+    return false;
+}
+
+static bool prefixed_declarator_after(const Parser *ps, int close,
+                                      bool has_prefix)
+{
+    static const char *const attrs[] = {
+        "__attribute", "__attribute__", "__declspec",
+        "alignas", "_Alignas", "asm", "__asm__", "__asm"
+    };
+    int j = close + 1;
+    bool saw_type = false;
+    bool saw_star = false;
+    int steps = 0;
+
+    while (j >= 0 && j < ps->n && steps < 60) {
+        size_t k;
+        bool attr = false;
+
+        if (tok_kind(ps, j, TK_PREPROC)) {
+            /*
+             * Alternative branch headers are handled by the conditional
+             * body scan.  Do not treat a declaration in the #else branch
+             * as the return type of the first branch's header.
+             */
+            if (preproc_is(ps, j, "else") || preproc_is(ps, j, "elif"))
+                return false;
+            j++;
+            steps++;
+            continue;
+        }
+        /*
+         * Member-function suffix qualifiers may follow the parameter
+         * list: "size_type max_size() const throw() { ... }".  They
+         * belong to the current declarator, not to a following
+         * declaration; without this, "throw(" looked like the start of
+         * a prefixed declarator and the real member was rejected.
+         */
+        {
+            static const char *const suffix[] = {
+                "const", "volatile", "throw", "noexcept",
+                "override", "final", "mutable"
+            };
+            bool is_suffix = false;
+
+            for (k = 0; k < SI_ARRAY_LEN(suffix); k++) {
+                if (tok_text(ps, j, suffix[k])) {
+                    is_suffix = true;
+                    break;
+                }
+            }
+            if (is_suffix) {
+                j++;
+                steps++;
+                continue;
+            }
+        }
+        for (k = 0; k < SI_ARRAY_LEN(attrs); k++) {
+            if (tok_text(ps, j, attrs[k])) {
+                attr = true;
+                break;
+            }
+        }
+        if (attr) {
+            if (j + 1 < ps->n && tok_is(ps, j + 1, '(') &&
+                ps->match[j + 1] > 0) {
+                j = ps->match[j + 1] + 1;
+                steps += 2;
+            } else {
+                j++;
+                steps++;
+            }
+            continue;
+        }
+        if (signature_type_token(ps, j)) {
+            saw_type = true;
+            j++;
+            steps++;
+            continue;
+        }
+        if (tok_is(ps, j, '*') || tok_is(ps, j, '&')) {
+            saw_star = true;
+            j++;
+            steps++;
+            continue;
+        }
+        if (tok_ident(ps, j)) {
+            /*
+             * A mixed-case return-type macro is followed by the real
+             * declarator:
+             *   static ElfW(Addr) obj_symbol_final_value(...)
+             * Reject the macro candidate instead of treating the real
+             * parameter list as a K&R body.  Uppercase and "__" names
+             * are usually attributes after a genuine declarator.
+             */
+            const char *nm = ps->src + ps->t[j].start;
+            int nl = ps->t[j].len;
+            bool annotation = tok_all_upper(ps, j) ||
+                (nl >= 2 && nm[0] == '_' && nm[1] == '_');
+            if (j + 1 < ps->n && tok_is(ps, j + 1, '(')) {
+                /*
+                 * An annotation macro may carry arguments after the
+                 * declarator:
+                 *   extern int f(...) __nonnull ((1, 2));
+                 * Skip its argument list and keep looking for the ';'.
+                 */
+                int close_paren = annotation ?
+                    find_close_paren(ps, j + 1) : -1;
+                if (close_paren > j + 1) {
+                    j = close_paren + 1;
+                    steps += 2;
+                    continue;
+                }
+                /*
+                 * Any other identifier followed by a parameter list is
+                 * a new declarator.  The candidate was a macro
+                 * invocation before a real declaration:
+                 *   IMPLEMENT_LHASH_COMP_FN(...)
+                 *   static int table_check(...)
+                 *   STACK_OF(X509) *foo(...)
+                 */
+                return true;
+            }
+            if (j + 1 < ps->n &&
+                (tok_is(ps, j + 1, ';') || tok_is(ps, j + 1, '['))) {
+                if (annotation) {
+                    j++;
+                    steps++;
+                    continue;
+                }
+                /*
+                 * A trailing annotation macro belongs to the current
+                 * declarator, while a typed declarator after a macro
+                 * invocation starts a new declaration:
+                 *   extern int inet_addr(...) __THROW;
+                 *   gchar *g_strdup(...) internal_function;
+                 *   int table_check(...) new_table[4];
+                 */
+                if ((tok_is(ps, j + 1, ';') ||
+                     tok_is(ps, j + 1, '[')) &&
+                    kr_declaration_has_body(ps, j + 1))
+                    return false;   /* K&R parameter declaration */
+                /*
+                 * Without a return type the identifier is a declarator
+                 * after a type macro (DemoElfW(Word) field;), not a
+                 * trailing annotation on a function.
+                 */
+                return saw_type || saw_star || !has_prefix;
+            }
+            if (annotation) {
+                /*
+                 * A type macro in a K&R parameter declaration is
+                 * followed by the parameter name:
+                 *   MD4Init(MDp)
+                 *   MD_CTX *MDp;
+                 *   { ... }
+                 * Do not scan past it: the declaration belongs to the
+                 * candidate, not to a following declarator.
+                 */
+                if (j + 1 < ps->n &&
+                    (tok_is(ps, j + 1, '*') || tok_is(ps, j + 1, '&') ||
+                     tok_is(ps, j + 1, '{') || tok_is(ps, j + 1, '}')))
+                    return false;
+                j++;
+                steps++;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool starts_function_declarator(const Parser *ps, int open)
+{
+    int prev = open - 1;
+
+    if (!tok_ident(ps, prev) || signature_type_token(ps, prev))
+        return false;
+    /* An array dimension such as arr[SIZE(x)] is not a declarator. */
+    if (prev > 0 && tok_is(ps, prev - 1, '['))
+        return false;
+    return true;
+}
+
+static bool preceded_by_attribute(const Parser *ps, int name)
+{
+    static const char *const attrs[] = {
+        "__attribute", "__attribute__", "__declspec",
+        "alignas", "_Alignas"
+    };
+    int close = name - 1;
+    int open;
+    size_t k;
+
+    if (close < 0 || !tok_is(ps, close, ')'))
+        return false;
+    open = find_open_paren(ps, close);
+    if (open <= 0)
+        return false;
+    for (k = 0; k < SI_ARRAY_LEN(attrs); k++) {
+        if (tok_text(ps, open - 1, attrs[k]))
+            return true;
+    }
+    return false;
+}
 
 static void parse_functions(Parser *ps)
 {
     int *scope_stack = xmalloc((size_t)(ps->n + 1) * sizeof(*scope_stack));
-    int cond_stack[64];
+    int cond_paren[64];
+    bool cond_zero[64];
+    bool cond_had_else[64];
     int cond_top = -1;
     int top = -1;
+    int paren_depth = 0;
     int i;
+    bool in_typedef = false;
+    int typedef_depth = 0;
+    int ctor_init_until = -1;
 
     for (i = 0; i < ps->n; i++) {
         int open;
         int close;
         int name;
+        int sig_name;
+        bool paren_declarator = false;
         int k;
         int depth_paren = 0;
         int depth_brack = 0;
@@ -947,41 +1788,125 @@ static void parse_functions(Parser *ps)
         bool seen_colon = false;
         int body = -1;
         bool in_aggregate;
+        bool in_extern;
         int sig_start;
         int end_line;
 
+        /*
+         * Take the scope from the global brace pass instead of replaying
+         * conditional branches here.  A '#if' branch may close a brace the
+         * '#else' branch leaves open, so a private stack drifts one level
+         * and hides every later declaration at file scope.  ps->depth[] has
+         * already resolved those branches.
+         */
+        top = tok_is(ps, i, '{') ? ps->depth[i] : ps->depth[i] - 1;
+
+        if (tok_is(ps, i, '(')) {
+            paren_depth++;
+            continue;
+        }
+        if (!in_typedef && tok_text(ps, i, "typedef")) {
+            in_typedef = true;
+            typedef_depth = ps->depth[i];
+        }
+        if (in_typedef && tok_is(ps, i, ';') &&
+        ps->depth[i] <= typedef_depth)
+        in_typedef = false;
         if (preproc_is(ps, i, "if") || preproc_is(ps, i, "ifdef") ||
         preproc_is(ps, i, "ifndef"))
         {
-            if (cond_top + 1 < (int)SI_ARRAY_LEN(cond_stack))
-            cond_stack[++cond_top] = top;
+            if (cond_top + 1 < (int)SI_ARRAY_LEN(cond_paren)) {
+                cond_top++;
+                cond_paren[cond_top] = paren_depth;
+                cond_zero[cond_top] = preproc_condition_zero(ps, i);
+                cond_had_else[cond_top] = false;
+            }
             continue;
         }
         if (preproc_is(ps, i, "else") || preproc_is(ps, i, "elif")) {
-            if (cond_top >= 0)
-            top = cond_stack[cond_top];
+            if (cond_top >= 0) {
+                /*
+                 * A parenthesis opened in the previous branch does not
+                 * carry over: conditionals sometimes split an 'if (' so
+                 * each branch has its own opening and shares the closing
+                 * ')'.  Restore the depth saved at '#if' before scanning
+                 * the alternative branch.
+                 */
+                paren_depth = cond_paren[cond_top];
+                cond_had_else[cond_top] = true;
+            }
             continue;
         }
         if (preproc_is(ps, i, "endif")) {
-            if (cond_top >= 0)
-            cond_top--;
+            if (cond_top >= 0) {
+                /*
+                * '#if 0' is inactive: parentheses opened inside the branch
+                * cannot continue past '#endif'.
+                */
+                if (cond_zero[cond_top] && !cond_had_else[cond_top])
+                    paren_depth = cond_paren[cond_top];
+                cond_top--;
+            }
             continue;
         }
         if (tok_is(ps, i, '{')) {
             int scope = ps->brace_scope[i];
-            scope_stack[++top] = scope ? scope : SCOPE_BLOCK;
+            scope_stack[top] = scope ? scope : SCOPE_BLOCK;
             continue;
         }
         if (tok_is(ps, i, '}')) {
-            if (top >= 0)
-            top--;
+            /*
+             * A stray quote in invalid source (for example an intentionally
+             * multi-line usage string) can leave '(' without its matching
+             * ')' at the lexer level.  Parentheses never legitimately cross
+             * a closing brace, so recover here instead of treating every
+             * later function's parameter list as nested.
+             */
+            paren_depth = 0;
             continue;
         }
         if (!tok_is(ps, i, ')'))
         continue;
+        if (paren_depth == 0)
+        continue;
+        paren_depth--;
+        /* Member initializers in a C++ constructor are not functions. */
+        if (i < ctor_init_until)
+        continue;
+        /*
+         * Only the outermost parameter list can declare a function.  A
+         * candidate nested inside a multi-line macro invocation such as
+         *   DECLARE_EVENT_CLASS(x,
+         *       TP_fast_assign(
+         *           if (cond) memcpy(dst, src, n);
+         *       ))
+         * is code in a macro argument, not a prototype.  Its closing
+         * parenthesis is at depth >= 2.
+         */
+        /*
+         * A function may return a pointer to a function (or array):
+         *   int (*name(void))(int);
+         * The named parameter list is nested in the declarator group,
+         * but it is still the function's parameter list.  A normal
+         * nested parameter list has no ')' + '(' after it.
+         */
+        if (paren_depth != 0) {
+            int group_open = find_open_paren(ps, i);
+            bool returns_pointer =
+                paren_depth == 1 && group_open > 2 &&
+                tok_ident(ps, group_open - 1) &&
+                (tok_is(ps, group_open - 2, '*') ||
+                 tok_is(ps, group_open - 2, '&')) &&
+                tok_is(ps, group_open - 3, '(') &&
+                i + 2 < ps->n && tok_is(ps, i + 1, ')') &&
+                (tok_is(ps, i + 2, '(') || tok_is(ps, i + 2, '['));
+            if (!returns_pointer)
+                continue;
+        }
 
         in_aggregate = top >= 0 && is_scope_aggregate(scope_stack[top]);
-        if (top >= 0 && !in_aggregate)
+        in_extern = top >= 0 && scope_stack[top] == SCOPE_EXTERN;
+        if (top >= 0 && !in_aggregate && !in_extern)
         continue;
         if (top < 0 && ps->depth[i] != 0)
         continue;
@@ -990,53 +1915,499 @@ static void parse_functions(Parser *ps)
         if (open <= 0)
         continue;
         name = open - 1;
+        /*
+         * Portable prototypes wrap parameters in an upper-case macro:
+         *   extern voidp malloc OF((uInt size));
+         *   extern int hcreate __P ((size_t nel));
+         * The real function name precedes the macro.  Require the doubled
+         * parenthesis so a normal call argument list is not mistaken for
+         * a declarator wrapper.
+         */
+        if (tok_all_upper(ps, name) && tok_ident(ps, name) &&
+            name > 0 && tok_ident(ps, name - 1) &&
+            open + 1 < ps->n && tok_is(ps, open + 1, '(') &&
+            !is_reserved_name(ps, name - 1))
+            name--;
+        sig_name = name;
+        /*
+         * A parenthesized declarator name keeps a function-like macro from
+         * expanding:
+         *   gboolean
+         *   (g_once_init_enter) (volatile void *location)
+         * The inner identifier is the real function name; the parameter
+         * list that follows the group belongs to it.
+         */
+        if (open + 2 == i && tok_ident(ps, open + 1) &&
+            i + 1 < ps->n && tok_is(ps, i + 1, '(') &&
+            find_close_paren(ps, i + 1) > i + 1) {
+            int real_open = i + 1;
+            int real_close = find_close_paren(ps, real_open);
+            sig_name = name;
+            name = open + 1;
+            i = real_close;
+            open = real_open;
+            paren_declarator = true;
+        }
         if (!tok_ident(ps, name) || is_reserved_name(ps, name))
         continue;
+        /*
+        * Attribute macros contain calls such as
+        * __attribute__((aligned(16))).  Their arguments are not function
+        * declarations; a real function name is not directly preceded by
+        * '(' (a parenthesized declarator is rejected below because its
+        * group is followed by another parameter list).
+        */
+        if (!paren_declarator && name > 0 && tok_is(ps, name - 1, '('))
+        continue;
+        /*
+         * A call used as an array dimension or initializer is not a
+         * function declaration.  The same pattern appears in class
+         * member initializers and in macro arguments such as
+         * DEFINE(name, offsetof(struct X, field)).  Reject those
+         * candidates before they become bogus prototypes.
+         */
+        if (name > 0) {
+            if (tok_is(ps, name - 1, '=') || tok_is(ps, name - 1, ',') ||
+                tok_is(ps, name - 1, '[') || tok_is(ps, name - 1, '.') ||
+                tok_is(ps, name - 1, '?'))
+                continue;
+            if (tok_is(ps, name - 1, '>') && name > 1 &&
+                tok_is(ps, name - 2, '-'))
+                continue;
+        }
+        if (i + 1 < ps->n && tok_is(ps, i + 1, ']'))
+            continue;
+        /* A typedef can declare a function type or a function pointer, but
+        * never a function body.  Its name(s) belong to the typedef parser. */
+        if (in_typedef)
+        continue;
+        if (prefixed_declarator_after(ps, i,
+                                      name_has_type_prefix(ps, name)))
+        continue;
 
-        for (k = i + 1; k < ps->n && k < i + 180; k++) {
-            if (tok_is(ps, k, '(')) {
-                depth_paren++;
-            } else if (tok_is(ps, k, ')'))
-            {
-                if (depth_paren > 0)
-                depth_paren--;
-            } else if (tok_is(ps, k, '['))
-            {
-                depth_brack++;
-            } else if (tok_is(ps, k, ']'))
-            {
-                if (depth_brack > 0)
-                depth_brack--;
-            } else if (depth_paren == 0 && depth_brack == 0)
-            {
-                if (tok_is(ps, k, '{')) {
-                    def = true;
-                    body = k;
-                    break;
+        {
+            /*
+             * A conditional may put alternative function headers before a
+             * shared body:
+             *   #ifdef L_atexit
+             *   int atexit(...)
+             *   #else
+             *   int old_atexit(...);
+             *   int old_atexit(...)
+             *   #endif
+             *   { ... }
+             * Tokens in the alternative branch do not end the first
+             * candidate's declaration.  Skip that branch so the first
+             * definition owns the shared body.
+             */
+            bool cond_skip = false;
+            int cond_level = 0;
+
+            for (k = i + 1; k < ps->n && k < i + 180; k++) {
+                if (tok_kind(ps, k, TK_PREPROC)) {
+                    if (preproc_is(ps, k, "if") ||
+                        preproc_is(ps, k, "ifdef") ||
+                        preproc_is(ps, k, "ifndef")) {
+                        if (cond_skip)
+                            cond_level++;
+                    } else if (preproc_is(ps, k, "else") ||
+                               preproc_is(ps, k, "elif")) {
+                        if (!cond_skip) {
+                            cond_skip = true;
+                            cond_level = 0;
+                        } else if (cond_level > 0) {
+                            cond_level--;
+                        } else {
+                            cond_skip = false;
+                        }
+                    } else if (preproc_is(ps, k, "endif")) {
+                        if (cond_skip) {
+                            if (cond_level > 0) {
+                                cond_level--;
+                            } else {
+                                int nxt = k + 1;
+                                cond_skip = false;
+                                while (nxt < ps->n &&
+                                       tok_kind(ps, nxt, TK_PREPROC))
+                                    nxt++;
+                                if (nxt < ps->n && tok_is(ps, nxt, '{')) {
+                                    def = true;
+                                    body = nxt;
+                                } else if (nxt < ps->n) {
+                                    /*
+                                     * Conditional attributes may sit
+                                     * between a parameter list and its
+                                     * semicolon:
+                                     *   extern void f(void)
+                                     *   #ifdef X
+                                     *       attr("...")
+                                     *   #else
+                                     *       other("...")
+                                     *   #endif
+                                     *   ;
+                                     * Keep scanning for the terminator.
+                                     */
+                                    int d = 0;
+                                    for (; nxt < ps->n && nxt < k + 60;
+                                         nxt++) {
+                                        if (tok_is(ps, nxt, '(')) {
+                                            d++;
+                                        } else if (tok_is(ps, nxt, ')')) {
+                                            if (d > 0)
+                                                d--;
+                                        } else if (d == 0 &&
+                                                   tok_is(ps, nxt, ';')) {
+                                            proto = true;
+                                            break;
+                                        } else if (d == 0 &&
+                                                   tok_is(ps, nxt, '{')) {
+                                            def = true;
+                                            body = nxt;
+                                            break;
+                                        } else if (d == 0 &&
+                                                   (tok_is(ps, nxt, '=') ||
+                                                    tok_is(ps, nxt, '}'))) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    continue;
                 }
-                if (tok_is(ps, k, ';') || tok_is(ps, k, '=')) {
-                    proto = true;
-                    break;
-                }
-                if (tok_is(ps, k, ':')) {
-                    seen_colon = true;
-                } else if (tok_is(ps, k, ',') && !seen_colon)
+                if (cond_skip)
+                    continue;
+                if (tok_is(ps, k, '(')) {
+                    depth_paren++;
+                } else if (tok_is(ps, k, ')'))
                 {
-                    break;
-                } else if (tok_is(ps, k, '}'))
+                    if (depth_paren > 0)
+                        depth_paren--;
+                } else if (tok_is(ps, k, '['))
                 {
-                    break;
+                    depth_brack++;
+                } else if (tok_is(ps, k, ']'))
+                {
+                    if (depth_brack > 0)
+                        depth_brack--;
+                } else if (depth_paren == 0 && depth_brack == 0)
+                {
+                    if (tok_is(ps, k, '{')) {
+                        def = true;
+                        body = k;
+                        break;
+                    }
+                    if (tok_is(ps, k, ';')) {
+                        proto = true;
+                        break;
+                    }
+                    /*
+                     * name(...) = initializer is a macro declaring an object,
+                     * not a function declaration.  Treating it as a prototype
+                     * creates a bogus symbol (e.g. DEFINE_PCI_DEVICE_TABLE).
+                     */
+                    if (tok_is(ps, k, '='))
+                        break;
+                    if (tok_is(ps, k, ':')) {
+                        seen_colon = true;
+                    } else if (tok_is(ps, k, ',') && !seen_colon)
+                    {
+                        /*
+                         * A K&R parameter declaration may declare several
+                         * parameters at once:
+                         *   static void f(a, b)
+                         *   char *a, *b;
+                         *   { ... }
+                         * The top-level comma belongs to that declaration,
+                         * not to a second declarator of the candidate.
+                         */
+                        if (!(top < 0 && ps->depth[i] == 0 &&
+                              name_has_type_prefix(ps, name) &&
+                              kr_declaration_has_body(ps, k)))
+                            break;
+                    } else if (tok_is(ps, k, '}'))
+                    {
+                        break;
+                    }
                 }
             }
         }
         if (!def && !proto)
         continue;
-        if (!signature_prefix(ps, name, in_aggregate, &sig_start))
-        continue;
+        /*
+         * K&R definitions put the parameter declarations between the
+         * parameter list and the body:
+         *   void func(a, b)
+         *   int a;
+         *   int b;
+         *   { ... }
+         * The first ';' found by the forward scan is a declaration, not the
+         * end of a prototype.  If the next code token opens a body, treat
+         * the declaration sequence as part of a function definition.
+         */
+        if (proto && top < 0 && ps->depth[i] == 0) {
+            int nxt = k + 1;
+            while (nxt < ps->n) {
+                if (tok_kind(ps, nxt, TK_PREPROC)) {
+                    nxt++;
+                    continue;
+                }
+                /*
+                 * A new declarator has its own parameter list or
+                 * initializer; a struct body contains a '{' too.
+                 */
+                if (tok_is(ps, nxt, '(')) {
+                    /*
+                     * K&R parameter declarations may contain a function
+                     * pointer, whose parentheses are not a new function
+                     * declarator:
+                     *   int foo(cb, x)
+                     *   int (*cb)(int);
+                     *   int x;
+                     *   { ... }
+                     * An annotation macro may wrap the parameter list:
+                     *   void (*done) __P((void *));
+                     * Skip the macro's balanced argument list instead of
+                     * treating it as the next declarator.
+                     */
+                    if (starts_function_declarator(ps, nxt) &&
+                        !annotation_after_declarator(ps, nxt - 1))
+                        break;
+                    {
+                        int close = find_close_paren(ps, nxt);
+                        if (close > nxt) {
+                            nxt = close + 1;
+                            continue;
+                        }
+                    }
+                }
+                if (tok_is(ps, nxt, '=') || tok_is(ps, nxt, '}'))
+                    break;
+                if (tok_is(ps, nxt, '{')) {
+                    /*
+                     * A K&R body starts after the last parameter
+                     * declaration.  A struct/union/enum body follows a
+                     * tag, not a ';', and must not be mistaken for it.
+                     */
+                    int prev = nxt - 1;
+                    while (prev > 0 && tok_kind(ps, prev, TK_PREPROC))
+                        prev--;
+                    if (tok_is(ps, prev, ';')) {
+                        proto = false;
+                        def = true;
+                        body = nxt;
+                    }
+                    break;
+                }
+                nxt++;
+            }
+        }
+        {
+            bool have_sig;
+            sig_start = name;
+            have_sig = signature_prefix(ps, sig_name, in_aggregate,
+                                        &sig_start);
+            /*
+             * The return type of a parenthesized declarator may be a
+             * single typedef name:
+             *   gboolean
+             *   (g_once_init_enter) (volatile void *location)
+             * signature_prefix() scans before that name and would stop at
+             * the previous function's closing brace.  The name itself is
+             * the return type, so keep it as the signature start.
+             */
+            if (!have_sig && paren_declarator) {
+                sig_start = sig_name;
+                have_sig = true;
+            }
+            /*
+             * Old K&R code omits the return type:
+             *   main()
+             *   { ... }
+             * A body at file scope makes the candidate a definition even
+             * without a return-type prefix.
+             */
+            if (!have_sig) {
+                bool plain_definition =
+                    def && top < 0 && ps->depth[i] == 0 &&
+                    (name == 0 || tok_is(ps, name - 1, ';') ||
+                     tok_is(ps, name - 1, '}') ||
+                     tok_is(ps, name - 1, ':') ||
+                     tok_text(ps, name - 1, "::") ||
+                     tok_kind(ps, name - 1, TK_PREPROC));
+                /*
+                 * Reject a file-scope macro statement whose closing ')'
+                 * is followed by another declaration and then a body:
+                 *   libc_hidden_def(herror)
+                 *   const char *hstrerror(int err) { ... }
+                 * The forward scan sees that body, but the macro call is
+                 * not a K&R function definition.
+                 */
+                if (plain_definition) {
+                    int m = i + 1;
+                    for (; m < body; m++) {
+                        if (tok_is(ps, m, '(')) {
+                            plain_definition = false;
+                            break;
+                        }
+                    }
+                }
+                /*
+                 * An attribute on its own line may precede an untyped
+                 * implicit-int definition:
+                 *   __attribute ((always_inline))
+                 *   open_dir_stream (struct data *d) { ... }
+                 */
+                if (!plain_definition &&
+                    preceded_by_attribute(ps, sig_name))
+                    plain_definition = true;
+                if (!plain_definition)
+                    continue;
+            }
+        }
 
         close = i;
+        /*
+         * Doxygen-only prototypes such as
+         *   void *tevent_req_data(struct tevent_req *req, #type);
+         * use '#' inside the parameter list.  They are not real C, and
+         * indexing them creates bogus call targets for the same-named
+         * macro.  Reject the whole candidate.
+         */
+        for (k = open; k <= close; k++) {
+            if (tok_is(ps, k, '#'))
+            break;
+        }
+        if (k <= close)
+        continue;
+        /*
+         * An annotation macro before a real declaration can look like a
+         * function:
+         *   static __printf(3, 4)
+         *   void _ldm_printk(...) { ... }
+         * The candidate's ')' is followed by the return type of the next
+         * declaration, so it is not the function name.
+         */
+        if (!def && followed_by_declaration(ps, i + 1))
+        continue;
+        /*
+         * An upper-case macro invocation at the start of a declaration is
+         * a type or annotation, not a function name:
+         *   DECLARE_STACK_OF(X509)
+         *   STACK_OF(X509) *foo(void)
+         * A real upper-case function name normally has a return type
+         * before it, so keep those.
+         */
+        if (tok_all_upper(ps, name) && !name_has_type_prefix(ps, name))
+        continue;
+        /*
+         * OF((args)) is an annotation macro around a parameter list, not a
+         * function.  A real parameter list does not start with '('.
+         */
+        if (tok_all_upper(ps, name) && open + 1 < ps->n &&
+            tok_is(ps, open + 1, '('))
+        continue;
+        /*
+         * A type macro used as a return type is followed by '*' or '&'
+         * and then the real declarator:
+         *   STACK_OF(X509) *TS_REQ_get_exts(...)
+         * The macro name is not the function.
+         */
+        if (i + 1 < ps->n &&
+            (tok_is(ps, i + 1, '*') || tok_is(ps, i + 1, '&')))
+        continue;
+        /*
+         * Chained macro invocations and leading type macros put another
+         * identifier right after the parameter list:
+         *   DECLARE_STACK_OF(X) DECLARE_ASN1_SET_OF(X)
+         *   TYPE_MACRO(X) real_name(...)
+         * Only upper-case candidates are rejected: mixed-case functions
+         * can legitimately be followed by a trailing annotation macro.
+         */
+        if (tok_all_upper(ps, name) && i + 1 < ps->n &&
+            tok_ident(ps, i + 1)) {
+            const char *nt = ps->src + ps->t[i + 1].start;
+            int nl = ps->t[i + 1].len;
+            int j = i + 2;
+            bool qualifier =
+                (nl == 5 && memcmp(nt, "const", 5) == 0) ||
+                (nl == 8 && memcmp(nt, "volatile", 8) == 0) ||
+                (nl == 8 && memcmp(nt, "noexcept", 8) == 0) ||
+                (nl == 8 && memcmp(nt, "override", 8) == 0) ||
+                (nl == 5 && memcmp(nt, "final", 5) == 0) ||
+                (nl == 5 && memcmp(nt, "throw", 5) == 0) ||
+                (nl == 8 && memcmp(nt, "requires", 8) == 0) ||
+                (nl >= 2 && nt[0] == '_' && nt[1] == '_');
+            if (!qualifier) {
+                if (j < ps->n &&
+                    (tok_is(ps, j, '(') || tok_is(ps, j, '*') ||
+                     tok_is(ps, j, '&') || tok_is(ps, j, ';') ||
+                     tok_is(ps, j, '[') || tok_is(ps, j, '=') ||
+                     tok_is(ps, j, ',')))
+                    continue;
+                if (tok_text(ps, i + 1, "typedef") ||
+                    tok_text(ps, i + 1, "struct") ||
+                    tok_text(ps, i + 1, "union") ||
+                    tok_text(ps, i + 1, "enum") ||
+                    tok_text(ps, i + 1, "class") ||
+                    tok_text(ps, i + 1, "namespace") ||
+                    tok_text(ps, i + 1, "template") ||
+                    tok_text(ps, i + 1, "extern") ||
+                    tok_text(ps, i + 1, "static"))
+                    continue;
+            }
+        }
+        /*
+        * A function-pointer declarator such as
+        *   size_t (*save)(int);
+        *   enum PixelFormat (*get_format)(...);
+        * has its real name inside the declarator group.  The identifier
+        * before the first '(' is a type name, not a function.  The actual
+        * parameter list or array dimensions follow the group, so a '(' or
+        * '[' after the closing ')' means this candidate is a type or
+        * declarator, not the function name.
+        */
+        if (i + 1 < ps->n && (tok_is(ps, i + 1, '(') ||
+        tok_is(ps, i + 1, '[')))
+        continue;
         if (def && body >= 0) {
             int body_close = matching_brace(ps, body);
+            if (body_close < 0) {
+                /*
+                 * A conditional that wraps only the opening brace leaves
+                 * the first branch's brace unmatched:
+                 *   #if MULTI
+                 *   int cli_main(...) {
+                 *   #else
+                 *   int main(...) {
+                 *   #endif
+                 *       ...
+                 *   }
+                 * Both definitions share the body selected by the last
+                 * branch.  Use the next alternative brace's match so the
+                 * first definition gets a real body range.
+                 */
+                int alt = body + 1;
+                while (alt < ps->n) {
+                    if (tok_kind(ps, alt, TK_PREPROC)) {
+                        alt++;
+                        continue;
+                    }
+                    if (tok_is(ps, alt, '{')) {
+                        int alt_close = matching_brace(ps, alt);
+                        if (alt_close > alt) {
+                            body_close = alt_close;
+                            break;
+                        }
+                    } else if (tok_is(ps, alt, '}') ||
+                               tok_is(ps, alt, ';')) {
+                        break;
+                    }
+                    alt++;
+                }
+            }
             if (body_close >= 0)
             end_line = ps->t[body_close].line;
             else
@@ -1044,6 +2415,29 @@ static void parse_functions(Parser *ps)
         } else {
             end_line = ps->t[close].line;
         }
+        /*
+         * A constructor's parameter list is followed by ':' and member
+         * initializers:
+         *   PartInfo(): Enabled(false) {}
+         * Only the constructor itself is a function; skip candidates in
+         * the initializer list until its body.
+         */
+        if (def && body >= 0 && i + 1 < ps->n &&
+            tok_is(ps, i + 1, ':'))
+            ctor_init_until = body;
+        /*
+         * K&R parameter declarations sit between the parameter list and the
+         * body.  They declare the function's parameters, not file-scope
+         * variables, so parse_variables() must not index them globally:
+         *   static void f(a, b)
+         *   char *a, *b;
+         *   int count;
+         *   { ... }
+         * Mark the whole gap; annotations and conditional alternatives in
+         * it are declarations without file-scope objects as well.
+         */
+        if (def && body > i + 1)
+            memset(ps->kr_decl + i + 1, 1, (size_t)(body - i - 1));
         add_symbol(ps, def ? SYM_FUNCTION : SYM_PROTOTYPE, name, sig_start,
         close, end_line);
     }
@@ -1111,6 +2505,13 @@ static bool has_call_before_equal(const Parser *ps, int start, int end)
     int i;
     int brace = 0;
 
+    /*
+    * A top-level '=' makes this a declaration.  Parentheses before the '='
+    * are then declarator syntax (a function pointer such as
+    * int (*fp)(void) = handler) or attribute macros, not a bare call.
+    */
+    if (eq >= 0)
+    return false;
     for (i = start; i < stop; i++) {
         if (tok_is(ps, i, '{')) {
             brace++;
@@ -1178,6 +2579,206 @@ static int declarator_signature_end(Parser *ps, int name, int end)
     return q - 1;
 }
 
+/*
+* Find the identifier declared by a function-pointer declarator in the
+* range [seg, limit):  ( * name )( ... )  or  ( * name [N] )( ... ).
+* The parentheses make the last identifier before '=' the parameter type,
+* not the variable, so callers need this helper.  fp_open receives the
+* index of the opening '(' that starts the declarator, or -1.
+*/
+static int function_pointer_name(const Parser *ps, int seg, int limit,
+int *fp_open)
+{
+    int i;
+    int paren = 0;
+    if (fp_open)
+    *fp_open = -1;
+    for (i = seg; i < limit; i++) {
+        int name;
+        int q;
+        int depth;
+        if (tok_is(ps, i, ')')) {
+            if (paren > 0)
+            paren--;
+            continue;
+        }
+        if (!tok_is(ps, i, '('))
+        continue;
+        if (paren > 0 || i + 1 >= limit || !tok_is(ps, i + 1, '*')) {
+            paren++;
+            continue;
+        }
+        paren++;
+        q = i + 1;
+        q++;
+        while (q < limit && (tok_text(ps, q, "const") ||
+        tok_text(ps, q, "volatile") ||
+        tok_text(ps, q, "restrict") ||
+        tok_text(ps, q, "__restrict") ||
+        tok_text(ps, q, "__restrict__")))
+        q++;
+        if (q >= limit || !tok_ident(ps, q) || is_reserved_name(ps, q))
+        continue;
+        name = q;
+        depth = 1;
+        for (q = name + 1; q < limit && depth > 0; q++) {
+            if (tok_is(ps, q, '('))
+            depth++;
+            else if (tok_is(ps, q, ')'))
+            depth--;
+        }
+        if (depth == 0) {
+            if (fp_open)
+            *fp_open = i;
+            return name;
+        }
+    }
+    return -1;
+}
+
+/*
+* Name of an ordinary (non function-pointer) declarator in [seg, limit).
+* Trailing attribute macros are not part of the name:
+*   static const char table[] ALIGN1 = ...
+*   static int counters[] __attribute__((aligned(16))) = ...
+* The last identifier alone would be ALIGN1 or aligned, so walk back over
+* the attribute suffix and then over a '[...]' array declarator.
+*/
+/*
+ * Kernel code often puts a section/init annotation macro after the
+ * declarator:
+ *   static struct rtnl_link_ops link_ops __read_mostly = { ... };
+ *   struct alpha_machine_vector alcor_mv __initmv = { ... };
+ * The macro is not the variable.  Skip only known annotations: a broad
+ * "identifier starts with __" rule would rename real variables such as
+ * __gss_krb5_... to their type name.
+ */
+static bool trailing_annotation(const Parser *ps, int i)
+{
+    static const char *const names[] = {
+        "__read_mostly", "__write_mostly", "__ro_after_init", "__ro_mostly",
+        "__initmv", "__initdata", "__initconst", "__init", "__exit",
+        "__devinit", "__devexit", "__cpuinit", "__meminit",
+        "__devinitdata", "__devexitdata", "__cpuinitdata", "__meminitdata",
+        "__devinitconst", "__devexitconst", "__cpuinitconst",
+        "__meminitconst", "__initdata_refok", "__initconst_refok",
+        "__exitdata", "__refdata", "__refconst", "__latent_entropy",
+        "__visible", "__used", "__unused", "__weak", "__packed",
+        "__aligned", "__section", "__maybe_unused", "__must_check",
+        "__deprecated", "__designated_init", "__randomize_layout",
+        "__no_randomize_layout", "__nonstring", "__counted_by",
+        "__guarded_by", "__pt_guarded_by", "__sized_by",
+        "__cacheline_aligned", "____cacheline_aligned",
+        "__cacheline_aligned_in_smp", "____cacheline_aligned_in_smp",
+        "__nocfi", "__no_sanitize_address", "__no_sanitize_thread",
+        "__no_kcsan", "__no_instrument_function", "__flatten"
+    };
+    size_t k;
+
+    if (!tok_ident(ps, i))
+        return false;
+    for (k = 0; k < SI_ARRAY_LEN(names); k++) {
+        if (tok_text(ps, i, names[k]))
+            return true;
+    }
+    return false;
+}
+
+static int variable_declarator_name(const Parser *ps, int seg, int limit)
+{
+    int end = limit;
+    int name;
+    int guard = 0;
+
+    while (end > seg && guard++ < 8) {
+        int last = end - 1;
+        int open;
+        if (!tok_is(ps, last, ')'))
+        break;
+        open = find_open_paren(ps, last);
+        if (open <= seg || !tok_ident(ps, open - 1))
+        break;
+        /* int (name) = 3; -- the group itself is the declarator. */
+        if (open + 1 < last && tok_ident(ps, open + 1) &&
+        open + 2 == last && !is_reserved_name(ps, open + 1))
+        return open + 1;
+        end = open - 1;
+    }
+    name = last_ident_before(ps, seg, end);
+    /*
+     * Strip trailing section annotations (possibly more than one) while a
+     * real declarator remains before them.  Do not touch unknown names:
+     * extern const gss_OID_desc __gss_foo; keeps __gss_foo.
+     */
+    for (;;) {
+        int alt;
+        if (name < seg || !trailing_annotation(ps, name))
+            break;
+        alt = last_ident_before(ps, seg, name);
+        if (alt < seg || alt == name || is_reserved_name(ps, alt))
+            break;
+        name = alt;
+    }
+    /*
+     * An identifier inside an array dimension is not the declarator:
+     *   static handler_t table[MAX_HANDLERS] = { ... };
+     *   static binding_t bindings[MAX - MIN + 1] = { ... };
+     * last_ident_before() sees MAX_HANDLERS / MIN, which made the call graph
+     * attribute the initializer's [ref] edges to a dimension macro.  When the
+     * candidate sits inside brackets, take the last identifier at bracket
+     * depth zero instead.  Parentheses are left alone: a function-pointer
+     * declarator such as (MS_FAR *callback) has its own naming rules.
+     */
+    if (name > seg) {
+        int q;
+        int depth = 0;
+        int alt = -1;
+        for (q = seg; q < name; q++) {
+            if (tok_is(ps, q, '[')) {
+                depth++;
+            } else if (tok_is(ps, q, ']') && depth > 0) {
+                depth--;
+            }
+        }
+        if (depth > 0) {
+            int d = 0;
+            for (q = seg; q < limit; q++) {
+                if (tok_is(ps, q, '[')) {
+                    d++;
+                } else if (tok_is(ps, q, ']')) {
+                    if (d > 0)
+                        d--;
+                } else if (d == 0 && tok_ident(ps, q) &&
+                           !is_reserved_name(ps, q)) {
+                    alt = q;
+                }
+            }
+            if (alt >= 0)
+                name = alt;
+        }
+    }
+    if (name > seg && tok_is(ps, name - 1, ']')) {
+        int q = name - 1;
+        int depth = 0;
+        while (q >= seg) {
+            if (tok_is(ps, q, ']')) {
+                depth++;
+            } else if (tok_is(ps, q, '[')) {
+                depth--;
+                if (depth == 0)
+                break;
+            }
+            q--;
+        }
+        if (q > seg) {
+            int alt = last_ident_before(ps, seg, q);
+            if (alt >= 0 && !is_reserved_name(ps, alt))
+            name = alt;
+        }
+    }
+    return name;
+}
+
 static void variable_segment(Parser *ps, int seg, int end,
 int base_start, int base_end,
 bool first_seg, bool aggregate_tail)
@@ -1185,13 +2786,34 @@ bool first_seg, bool aggregate_tail)
     int limit = first_top_level_equal(ps, seg, end);
     int name;
     int sig_end;
+    int fp_name;
+    int fp_open = -1;
     Str sig;
 
     if (limit < 0)
     limit = end;
     if (limit <= seg)
     return;
-    name = last_ident_before(ps, seg, limit);
+    fp_name = function_pointer_name(ps, seg, limit, &fp_open);
+    if (fp_name >= 0) {
+        if (first_seg || aggregate_tail) {
+            add_symbol(ps, SYM_VARIABLE, fp_name, base_start, limit - 1,
+            ps->t[fp_name].line);
+        } else {
+            Str fsig;
+            (void)fp_open;
+            str_init(&fsig);
+            sig_append_range(ps, &fsig, base_start, base_end);
+            sig_append_range(ps, &fsig, seg, limit - 1);
+            if (fsig.len == 0)
+            str_putc(&fsig, '?');
+            add_symbol_raw(ps, SYM_VARIABLE, fp_name, fsig.data,
+            ps->t[fp_name].line);
+            str_free(&fsig);
+        }
+        return;
+    }
+    name = variable_declarator_name(ps, seg, limit);
     if (name < 0)
     return;
     sig_end = declarator_signature_end(ps, name, limit);
@@ -1302,10 +2924,152 @@ static void parse_members(Parser *ps, int open, int close)
     }
 }
 
+/*
+ * True when [start, end) holds a top-level '=', i.e. a declaration whose
+ * initializer may span a #if/#else/#endif chain.  Such a directive must not
+ * reset the statement start, or the declaration name is lost.  The
+ * initializer need not start with '{': a macro call can follow the guard:
+ *   static const T table[] = {
+ *   #if A
+ *       one,
+ *   #endif
+ *   };
+ *   static struct kobj_attribute attr =
+ *   #ifdef DEBUG
+ *   __ATTR(name, 0644, show, store);
+ *   #else
+ *   __ATTR(name, 0444, show, NULL);
+ *   #endif
+ *
+ * An assembler '.macro name reg=0' or a macro-based descriptor such as
+ *   DT_MACHINE_START(board, "...")
+ *       .init_machine = board_init,
+ *   MACHINE_END
+ * also carries a top-level '=', but it is not a declaration.  A top-level
+ * '.' is a reliable marker for both forms; keeping the statement open
+ * across the following directive would index assembly operands and
+ * designated fields as globals.
+ */
+static bool statement_has_open_initializer(const Parser *ps, int start, int end)
+{
+    int i;
+
+    for (i = start; i < end; i++) {
+        if (ps->depth[i] != 0)
+            continue;
+        if (tok_is(ps, i, '.'))
+            return false;
+        if (tok_is(ps, i, '='))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * A macro-generated declaration such as
+ *   ASN1_SEQUENCE(Type) = { ... } ASN1_SEQUENCE_END(Type)
+ * has no semicolon of its own.  The next real declaration shares the same
+ * statement, so parsing from the macro name would index its argument as a
+ * variable and attribute the later initializer to it.  Detect a top-level
+ * '=' whose declarator is an upper-case macro invocation and start at the
+ * last real declarator instead.
+ */
+static bool macro_style_equal(const Parser *ps, int eq)
+{
+    int close, open;
+
+    if (!tok_is(ps, eq, '='))
+        return false;
+    close = eq - 1;
+    if (!tok_is(ps, close, ')'))
+        return false;
+    open = find_open_paren(ps, close);
+    return open > 0 && tok_ident(ps, open - 1) &&
+           tok_all_upper(ps, open - 1);
+}
+
+static int macro_decl_start(const Parser *ps, int start, int end)
+{
+    int i;
+    int paren = 0;
+    int brack = 0;
+    int brace = 0;
+    int last_real = -1;
+    bool macro = false;
+
+    for (i = start; i < end; i++) {
+        if (tok_is(ps, i, '(')) {
+            paren++;
+        } else if (tok_is(ps, i, ')') && paren > 0) {
+            paren--;
+        } else if (tok_is(ps, i, '[')) {
+            brack++;
+        } else if (tok_is(ps, i, ']') && brack > 0) {
+            brack--;
+        } else if (tok_is(ps, i, '{')) {
+            brace++;
+        } else if (tok_is(ps, i, '}') && brace > 0) {
+            brace--;
+        } else if (tok_is(ps, i, '=') && paren == 0 && brack == 0 &&
+                   brace == 0) {
+            if (macro_style_equal(ps, i))
+                macro = true;
+            else
+                last_real = i;
+        }
+    }
+    if (!macro || last_real < 0)
+        return start;
+
+    paren = 0;
+    brack = 0;
+    brace = 0;
+    for (i = last_real - 1; i >= start; i--) {
+        if (tok_is(ps, i, ')')) {
+            if (paren == 0 && brack == 0 && brace == 0) {
+                int open = find_open_paren(ps, i);
+                if (open > start && tok_ident(ps, open - 1) &&
+                    tok_all_upper(ps, open - 1))
+                    return i + 1;
+            }
+            paren++;
+        } else if (tok_is(ps, i, '(')) {
+            if (paren > 0)
+                paren--;
+        } else if (tok_is(ps, i, ']')) {
+            brack++;
+        } else if (tok_is(ps, i, '[')) {
+            if (brack > 0)
+                brack--;
+        } else if (tok_is(ps, i, '}')) {
+            if (paren == 0 && brack == 0 && brace == 0)
+                return i + 1;
+            brace++;
+        } else if (tok_is(ps, i, '{')) {
+            if (brace > 0)
+                brace--;
+        } else if (tok_is(ps, i, ';') && paren == 0 && brack == 0 &&
+                   brace == 0) {
+            return i + 1;
+        }
+    }
+    return start;
+}
+
 static void parse_variables(Parser *ps)
 {
     int i;
     int stmt = 0;
+    int *braces;
+    int nbraces = 0;
+
+    /*
+     * Track the open braces so a directive can tell whether it sits inside
+     * an aggregate body.  compute_braces() may virtually close a branch at
+     * '#endif' (for example the inactive extern "C" of a C file), so the
+     * depth at the directive alone is not enough.
+     */
+    braces = xmalloc((size_t)(ps->n + 1) * sizeof(*braces));
 
     for (i = 0; i < ps->n; i++) {
         int start;
@@ -1313,8 +3077,40 @@ static void parse_variables(Parser *ps)
         int k;
 
         if (tok_kind(ps, i, TK_PREPROC)) {
-            stmt = i + 1;
+            /*
+             * A directive inside a brace cannot start or continue a
+             * file-scope declaration.  Advancing the statement start here
+             * would make a struct member after '#endif' look like a global
+             * variable and a type name after a guarded aggregate would be
+             * indexed as one.  Keep the enclosing declaration only while
+             * the directive is inside an aggregate body; an inactive
+             * extern "C" block must still reset it.
+             */
+            if (!statement_has_open_initializer(ps, stmt, i)) {
+                bool aggregate = false;
+                for (k = 0; k < nbraces; k++) {
+                    int scope = ps->brace_scope[braces[k]];
+                    if (scope == SYM_STRUCT || scope == SYM_UNION ||
+                        scope == SYM_ENUM || scope == SYM_CLASS) {
+                        aggregate = true;
+                        break;
+                    }
+                }
+                if (!aggregate)
+                    stmt = i + 1;
+            }
             continue;
+        }
+        if (tok_is(ps, i, '{')) {
+            braces[nbraces++] = i;
+            continue;
+        }
+        if (tok_is(ps, i, '}')) {
+            while (nbraces > 0 &&
+                   ps->match[braces[nbraces - 1]] != i)
+                nbraces--;
+            if (nbraces > 0)
+                nbraces--;
         }
         if (tok_is(ps, i, '}') && ps->depth[i] == 1) {
             int open = ps->match[i];
@@ -1341,10 +3137,17 @@ static void parse_variables(Parser *ps)
         if (!tok_is(ps, i, ';') || ps->depth[i] != 0)
         continue;
 
-        start = stmt;
+        start = macro_decl_start(ps, stmt, i);
         end = i;
         stmt = i + 1;
         if (end - start <= 1)
+        continue;
+        /*
+         * A K&R parameter declaration is part of a function definition.
+         * The first declaration may share its statement with the function
+         * header, so check the terminating semicolon as well as the start.
+         */
+        if (ps->kr_decl[start] || ps->kr_decl[end])
         continue;
         if (tok_text(ps, start, "typedef") || tok_text(ps, start, "using") ||
         tok_text(ps, start, "template") ||
@@ -1364,28 +3167,37 @@ static void parse_variables(Parser *ps)
             int decl_start = start;
             int base_end = -1;
 
-            if (aggregate_stmt) {
-                for (k = start; k < end; k++) {
-                    int scope;
-                    if (!tok_is(ps, k, '{'))
-                    continue;
-                    scope = ps->brace_scope[k];
-                    if (scope == SYM_STRUCT || scope == SYM_UNION ||
-                    scope == SYM_ENUM || scope == SYM_CLASS)
-                    {
-                        body_open = k;
-                        break;
-                    }
+            /*
+             * A definition may be preceded by storage or qualifier keywords:
+             *   static struct { int a; } table[] = { ... };
+             * Look for the aggregate brace instead of relying on the first
+             * token, but ignore a compound literal such as
+             *   struct Foo x = (struct Foo){ ... };
+             * whose brace also carries an aggregate scope.
+             */
+            for (k = start; k < end; k++) {
+                int scope;
+                if (!tok_is(ps, k, '{'))
+                continue;
+                scope = ps->brace_scope[k];
+                if ((scope == SYM_STRUCT || scope == SYM_UNION ||
+                scope == SYM_ENUM || scope == SYM_CLASS) &&
+                first_top_level_equal(ps, start, k) < 0)
+                {
+                    body_open = k;
+                    break;
                 }
-                if (body_open >= 0) {
-                    body_close = ps->match[body_open];
-                    if (body_close < 0 || body_close >= end)
-                    continue;
-                    base_end = body_open - 1;
-                    decl_start = body_close + 1;
-                    if (decl_start >= end)
-                    continue;
-                } else {
+            }
+            if (body_open >= 0) {
+                body_close = ps->match[body_open];
+                if (body_close < 0 || body_close >= end)
+                continue;
+                base_end = body_open - 1;
+                decl_start = body_close + 1;
+                if (decl_start >= end)
+                continue;
+            } else if (aggregate_stmt) {
+                {
                     int first = start + 1;
                     int ident_count = 0;
                     bool opaque_enum = false;
@@ -1410,15 +3222,24 @@ static void parse_variables(Parser *ps)
                 int eq = first_top_level_equal(ps, decl_start, end);
                 int limit = eq >= 0 ? eq : end;
                 int comma = first_top_level_comma(ps, decl_start, limit);
-                int first_name;
+                int fp_open = -1;
+                int fp_name = -1;
                 if (comma >= 0)
                 limit = comma;
-                first_name = last_ident_before(ps, decl_start, limit);
-                if (first_name < 0)
-                continue;
-                if (first_name == decl_start && !aggregate_stmt)
-                continue;
-                base_end = first_name - 1;
+                if (eq >= 0)
+                fp_name = function_pointer_name(ps, decl_start, limit,
+                &fp_open);
+                if (fp_name >= 0 && fp_open > decl_start) {
+                    base_end = fp_open - 1;
+                } else {
+                    int first_name =
+                    last_ident_before(ps, decl_start, limit);
+                    if (first_name < 0)
+                    continue;
+                    if (first_name == decl_start && !aggregate_stmt)
+                    continue;
+                    base_end = first_name - 1;
+                }
                 while (base_end >= start && type_suffix_token(ps, base_end))
                 base_end--;
                 if (base_end < start)
@@ -1467,19 +3288,20 @@ static void parse_variables(Parser *ps)
             }
         }
     }
+    free(braces);
 }
 
-static bool preproc_is(const Parser *ps, int i, const char *word)
+static bool tok_preproc_is(const char *src, const Tok *t, const char *word)
 {
     const char *s;
     int len;
     int p;
     size_t n;
 
-    if (i < 0 || i >= ps->n || ps->t[i].kind != TK_PREPROC)
+    if (!t || t->kind != TK_PREPROC)
     return false;
-    s = ps->src + ps->t[i].start;
-    len = ps->t[i].len;
+    s = src + t->start;
+    len = t->len;
     p = 0;
     while (p < len && (s[p] == ' ' || s[p] == '\t'))
     p++;
@@ -1497,10 +3319,176 @@ static bool preproc_is(const Parser *ps, int i, const char *word)
     return true;
 }
 
+static bool preproc_is(const Parser *ps, int i, const char *word)
+{
+    if (i < 0 || i >= ps->n)
+    return false;
+    return tok_preproc_is(ps->src, &ps->t[i], word);
+}
+
+/*
+ * Detect a literal '#if 0' directive.  Such a branch is guaranteed to be
+ * inactive, so braces inside it must not shift the brace depth of the code
+ * after '#endif'.  Realtek sources often comment out half of an if/else
+ * inside '#if 0', leaving one unmatched brace behind.
+ */
+static bool preproc_condition_zero(const Parser *ps, int i)
+{
+    const Tok *t;
+    const char *s;
+    int p;
+    int len;
+
+    if (!preproc_is(ps, i, "if"))
+    return false;
+    t = &ps->t[i];
+    s = ps->src + t->start;
+    len = t->len;
+    p = 0;
+    while (p < len && (s[p] == ' ' || s[p] == '\t'))
+    p++;
+    if (p >= len || s[p] != '#')
+    return false;
+    p++;
+    while (p < len && (s[p] == ' ' || s[p] == '\t'))
+    p++;
+    if (p + 2 > len || memcmp(s + p, "if", 2) != 0)
+    return false;
+    p += 2;
+    while (p < len && (s[p] == ' ' || s[p] == '\t'))
+    p++;
+    if (p >= len || s[p] != '0')
+    return false;
+    p++;
+    if (p < len && (isalnum((unsigned char)s[p]) || s[p] == '_' ||
+    s[p] == '.'))
+    return false;
+    return true;
+}
+
+typedef struct {
+    int saved_top;   /* top open-brace token at '#if' */
+    int saved_d;     /* brace depth at '#if' */
+    int if_tok;      /* token index of the '#if' directive */
+    int branch1_top; /* previous branch's top, for depth comparison */
+    int branch1_d;
+    int *branch_opens;   /* saved-chain opens and their previous matches */
+    int *branch_matches;
+    int branch_count;
+    bool had_else;
+    bool zero;       /* definite '#if 0' */
+    bool inactive_first; /* first branch is provably inactive */
+    bool cplusplus_fork; /* '#ifdef __cplusplus' language fork */
+    bool top_close;  /* this branch closed a brace opened before '#if' at depth 0 */
+    bool reopened;   /* this branch opened another scope after top_close */
+} BraceCond;
+
+/*
+ * The __cplusplus branch usually wraps an 'extern "C" {' that would put all
+ * following C declarations at depth 1.  preproc_cplusplus_inactive() marks
+ * the branch that the current language cannot compile, and '#endif' then
+ * restores the depth saved at '#if'.  The branch-preference heuristics below
+ * stay disabled for the fork: they compare branch shapes, and the inactive
+ * branch is discarded unconditionally instead.
+ */
+static bool preproc_cplusplus_fork(const Parser *ps, int i)
+{
+    const char *s = ps->src + ps->t[i].start;
+    int len = ps->t[i].len;
+    int p;
+
+    for (p = 0; p + 11 <= len; p++) {
+        if (memcmp(s + p, "__cplusplus", 11) != 0)
+            continue;
+        if (p > 0 && (isalnum((unsigned char)s[p - 1]) || s[p - 1] == '_'))
+            continue;
+        if (p + 11 < len &&
+            (isalnum((unsigned char)s[p + 11]) || s[p + 11] == '_'))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * In a C translation unit '#ifdef __cplusplus' guards C++-only code such as
+ * 'extern "C" {', while in C++ the '#ifndef __cplusplus' alternative is the
+ * inactive one.  Such a branch must not change the brace depth: the
+ * 'extern "C" {' pair usually encloses the whole file, so keeping it would
+ * put every following declaration one level deep and hide file-scope
+ * variables (and their initializers) from the index.
+ */
+static bool preproc_cplusplus_inactive(const Parser *ps, int i)
+{
+    bool cpp = parser_is_cpp(ps);
+
+    if (!preproc_cplusplus_fork(ps, i))
+        return false;
+    if (preproc_is(ps, i, "ifdef"))
+        return !cpp;
+    if (preproc_is(ps, i, "ifndef"))
+        return cpp;
+    return false;
+}
+
+/*
+ * Restore the brace stack to the state saved at '#if'.  The stack is a
+ * linked list through 'parent[]' (an open token points at the previous
+ * open), so popping a brace does not overwrite the saved chain.  Clear
+ * the conditional branch's matches on saved opens: those braces are open
+ * again after the restore and must not keep a match to a branch-only '}'.
+ */
+static void brace_cond_restore(Parser *ps, const int *parent, BraceCond *cf,
+int *top, int *d)
+{
+    int t;
+
+    for (t = cf->saved_top; t >= 0; t = parent[t]) {
+        int c = ps->match[t];
+
+        if (c >= 0) {
+            if (ps->match[c] == t)
+                ps->match[c] = -1;
+            ps->match[t] = -1;
+        }
+    }
+    *top = cf->saved_top;
+    *d = cf->saved_d;
+}
+
+/*
+ * Keep the first branch of a conditional whose alternative branch did not
+ * preserve its brace effect.  Both directions occur in vendor sources:
+ * one branch opens a shared body the alternative omits, or one branch
+ * closes a scope the alternative leaves open.  Either way the branch that
+ * matches the surrounding text must win or the rest of the file is parsed
+ * at the wrong depth.
+ */
+static void brace_cond_prefer_first(Parser *ps, BraceCond *cf, int *top,
+int *d)
+{
+    int k;
+
+    for (k = 0; k < cf->branch_count; k++) {
+        int t = cf->branch_opens[k];
+        int m = cf->branch_matches[k];
+        int cur = ps->match[t];
+
+        if (cur >= 0 && ps->match[cur] == t)
+            ps->match[cur] = -1;
+        ps->match[t] = m;
+        if (m >= 0)
+            ps->match[m] = t;
+    }
+    *top = cf->branch1_top;
+    *d = cf->branch1_d;
+}
+
 static void compute_braces(Parser *ps)
 {
-    int *stack = xmalloc((size_t)(ps->n + 1) * sizeof(*stack));
-    int cond_stack[64];
+    int *parent = xmalloc((size_t)(ps->n + 1) * sizeof(*parent));
+    BraceCond *cond = xmalloc(64 * sizeof(*cond));
+    int cond_cap = 64;
     int cond_top = -1;
     int top = -1;
     int d = 0;
@@ -1512,33 +3500,140 @@ static void compute_braces(Parser *ps)
         if (preproc_is(ps, i, "if") || preproc_is(ps, i, "ifdef") ||
         preproc_is(ps, i, "ifndef"))
         {
-            if (cond_top + 1 < (int)SI_ARRAY_LEN(cond_stack))
-            cond_stack[++cond_top] = d;
+            BraceCond *cf;
+
+            if (cond_top + 1 >= cond_cap) {
+                cond_cap *= 2;
+                cond = xrealloc(cond, (size_t)cond_cap * sizeof(*cond));
+            }
+            cf = &cond[++cond_top];
+            memset(cf, 0, sizeof(*cf));
+            cf->saved_top = top;
+            cf->saved_d = d;
+            cf->if_tok = i;
+            cf->zero = preproc_condition_zero(ps, i);
+            cf->inactive_first = cf->zero ||
+                preproc_cplusplus_inactive(ps, i);
+            cf->cplusplus_fork = preproc_cplusplus_fork(ps, i);
         } else if (preproc_is(ps, i, "else") ||
         preproc_is(ps, i, "elif"))
         {
-            if (cond_top >= 0)
-            d = cond_stack[cond_top];
+            /*
+             * Branches may each open the same scope or initializer and
+             * share one closing brace.  Drop the previous branch and
+             * restart the alternative from the '#if' state.
+             */
+            if (cond_top >= 0) {
+                BraceCond *cf = &cond[cond_top];
+                int t;
+                int k = 0;
+
+                /*
+                 * Remember the branch that just ended.  A later branch
+                 * may open fewer shared-body braces; '#endif' can then
+                 * keep the deeper branch (see ntfs-3g's KERNELPERMS
+                 * conditional 'if ... { ... #else ... #endif body }').
+                 */
+                cf->branch1_top = top;
+                cf->branch1_d = d;
+                free(cf->branch_opens);
+                free(cf->branch_matches);
+                cf->branch_count = 0;
+                for (t = cf->saved_top; t >= 0; t = parent[t])
+                    cf->branch_count++;
+                cf->branch_opens = xmalloc((size_t)(cf->branch_count + 1) *
+                sizeof(*cf->branch_opens));
+                cf->branch_matches = xmalloc((size_t)(cf->branch_count + 1) *
+                sizeof(*cf->branch_matches));
+                for (t = cf->saved_top; t >= 0; t = parent[t]) {
+                    cf->branch_opens[k] = t;
+                    cf->branch_matches[k] = ps->match[t];
+                    k++;
+                }
+                brace_cond_restore(ps, parent, cf, &top, &d);
+                cf->had_else = true;
+                cf->top_close = false;
+                cf->reopened = false;
+            }
         } else if (preproc_is(ps, i, "endif"))
         {
-            if (cond_top >= 0)
-            cond_top--;
-        } else if (tok_is(ps, i, '{'))
-        {
-            stack[++top] = i;
+            if (cond_top >= 0) {
+                BraceCond *cf = &cond[cond_top];
+
+                /*
+                 * '#if 0' never contributes code.  Also drop a branch
+                 * that conditionally closes the function's top-level
+                 * brace and then opens a replacement scope:
+                 *   #if ALT
+                 *       } else {
+                 *   #endif
+                 * Keeping such a branch would end the enclosing
+                 * function early.  Normal chains inside a function
+                 * close braces at depth > 0 and are retained.
+                 */
+                if (!cf->zero && !cf->cplusplus_fork && cf->had_else &&
+                    cf->branch1_d > d &&
+                    cf->branch1_d > cf->saved_d &&
+                    d >= cf->saved_d) {
+                    /*
+                     * The first branch opened a shared-body scope that
+                     * the alternative does not open, and the alternative
+                     * did not close a scope opened before '#if'.  Prefer
+                     * the first branch in that case.
+                     */
+                    brace_cond_prefer_first(ps, cf, &top, &d);
+                } else if (!cf->zero && !cf->cplusplus_fork &&
+                           cf->had_else && cf->branch1_d < cf->saved_d &&
+                           cf->branch1_d > 0 && d >= cf->saved_d) {
+                    /*
+                     * The first branch closed a scope opened before '#if'
+                     * and the alternative left it open.  Vendor sources
+                     * commonly conditionally close a loop or switch brace
+                     * this way; keeping the alternative would shift every
+                     * later declaration one level deeper and hide it.
+                     * Do not prefer a branch that closes back to file
+                     * scope: that would end the enclosing function, while
+                     * the alternative usually continues its if/else chain
+                     * (see boa's fmget.c).
+                     */
+                    brace_cond_prefer_first(ps, cf, &top, &d);
+                } else if ((cf->inactive_first && !cf->had_else) ||
+                    (cf->top_close && cf->reopened)) {
+                    brace_cond_restore(ps, parent, cf, &top, &d);
+                }
+                free(cf->branch_opens);
+                free(cf->branch_matches);
+                cf->branch_opens = NULL;
+                cf->branch_matches = NULL;
+                cond_top--;
+            }
+        } else if (tok_is(ps, i, '{')) {
+            parent[i] = top;
+            top = i;
             d++;
-        } else if (tok_is(ps, i, '}'))
-        {
+            if (cond_top >= 0 && cond[cond_top].top_close)
+                cond[cond_top].reopened = true;
+        } else if (tok_is(ps, i, '}')) {
             if (top >= 0) {
-                int open = stack[top--];
+                int open = top;
+
+                top = parent[open];
+                if (d > 0)
+                    d--;
                 ps->match[open] = i;
                 ps->match[i] = open;
+                if (cond_top >= 0 && open < cond[cond_top].if_tok &&
+                    ps->depth[open] == 0)
+                    cond[cond_top].top_close = true;
             }
-            if (d > 0)
-            d--;
         }
     }
-    free(stack);
+    free(parent);
+    for (i = 0; i <= cond_top; i++) {
+        free(cond[i].branch_opens);
+        free(cond[i].branch_matches);
+    }
+    free(cond);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2545,6 +4640,7 @@ static void parse_source(Project *p, int file_index, const char *src, int len)
     ps.match = xmalloc((size_t)ps.n * sizeof(*ps.match));
     ps.depth = xmalloc((size_t)ps.n * sizeof(*ps.depth));
     ps.brace_scope = xcalloc((size_t)ps.n, sizeof(*ps.brace_scope));
+    ps.kr_decl = xcalloc((size_t)ps.n, sizeof(*ps.kr_decl));
 
     compute_braces(&ps);
     for (i = 0; i < ps.n; i++) {
@@ -2559,6 +4655,7 @@ static void parse_source(Project *p, int file_index, const char *src, int len)
     free(ps.match);
     free(ps.depth);
     free(ps.brace_scope);
+    free(ps.kr_decl);
     lex_free(&lx);
 }
 
@@ -2714,6 +4811,12 @@ static bool tok_is_scope(const char *src, const Tok *t)
 {
     return t->kind == TK_PUNCT && t->len == 2 &&
     src[t->start] == ':' && src[t->start + 1] == ':';
+}
+
+static bool tok_is_arrow(const char *src, const Tok *t)
+{
+    return t->kind == TK_PUNCT && t->len == 2 &&
+    src[t->start] == '-' && src[t->start + 1] == '>';
 }
 
 static bool tok_is_text(const char *src, const Tok *t, const char *text)
@@ -3497,18 +5600,33 @@ static bool hidden_name(const char *name)
     return name[0] == '.';
 }
 
-static bool skip_dir_name(const char *name)
+/*
+* Build-output directory names are only skipped near the project root.
+* Deep directories with these names can be real code:
+* Linux has drivers/target and tools/build.  A top-level repo/build or
+* crate/target is almost always generated output.
+*/
+static bool skip_dir_name(const char *name, int depth)
 {
-    static const char *const skip[] = {
-        "node_modules", "__pycache__", "build", "out", "target", "dist",
-        "cmake-build-debug", "cmake-build-release", "CMakeFiles"
+    static const char *const always[] = {
+        "node_modules", "__pycache__", "cmake-build-debug",
+        "cmake-build-release", "CMakeFiles"
+    };
+    static const char *const near_root[] = {
+        "build", "out", "target", "dist"
     };
     size_t i;
     if (hidden_name(name))
     return true;
-    for (i = 0; i < SI_ARRAY_LEN(skip); i++) {
-        if (strcmp(name, skip[i]) == 0)
+    for (i = 0; i < SI_ARRAY_LEN(always); i++) {
+        if (strcmp(name, always[i]) == 0)
         return true;
+    }
+    if (depth <= 2) {
+        for (i = 0; i < SI_ARRAY_LEN(near_root); i++) {
+            if (strcmp(name, near_root[i]) == 0)
+            return true;
+        }
     }
     return false;
 }
@@ -3561,7 +5679,7 @@ int depth)
         child_rel = rel && *rel ? xasprintf("%s/%s", rel, ent.name)
         : xstrdup(ent.name);
         if (ent.is_dir) {
-            if (!skip_dir_name(ent.name))
+            if (!skip_dir_name(ent.name, depth + 1))
             scan_dir(p, child_abs, child_rel, depth + 1);
         } else if (has_source_ext(ent.name))
         {
@@ -3584,6 +5702,185 @@ static int cmp_project_file(const void *a, const void *b)
 
     /* Keep the order deterministic for names that differ only by case. */
     return c ? c : strcmp(fa->rel, fb->rel);
+}
+
+/*
+ * A typedef may name a function type rather than a variable type:
+ *   typedef int fn_t(void);
+ *   fn_t handler;
+ * The second line declares a function, but the variable parser sees a plain
+ * type name followed by an identifier.  Reclassify such declarations as
+ * prototypes after every file has been parsed; otherwise a foreign header
+ * declaration shadows the real function in CALL FLOW and hides [ref] sites.
+ */
+static bool ft_skip_word(const char *s, size_t len)
+{
+    static const char *const words[] = {
+        "extern", "static", "const", "volatile", "register", "inline",
+        "__inline", "__inline__", "auto", "restrict", "__restrict",
+        "__restrict__", "signed", "unsigned", "_Atomic", "typename"
+    };
+    size_t i;
+
+    for (i = 0; i < SI_ARRAY_LEN(words); i++) {
+        size_t n = strlen(words[i]);
+        if (n == len && memcmp(s, words[i], n) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool typedef_is_function_type(const Symbol *t)
+{
+    const char *sig = t->signature;
+    const char *p = sig;
+    const char *before;
+    const char *after;
+    size_t n = strlen(t->name);
+
+    if (!sig || n == 0)
+        return false;
+    while ((p = strstr(p, t->name)) != NULL) {
+        if ((p == sig || !ident_char((unsigned char)p[-1])) &&
+            !ident_char((unsigned char)p[n]))
+            break;
+        p++;
+    }
+    if (!p)
+        return false;
+    before = p;
+    while (before > sig && (before[-1] == ' ' || before[-1] == '\t'))
+        before--;
+    after = p + n;
+    while (*after == ' ' || *after == '\t')
+        after++;
+    if (*after == '(')
+        return before == sig || before[-1] != '*';
+    if (*after == ')' && before > sig && before[-1] == '(') {
+        after++;
+        while (*after == ' ' || *after == '\t')
+            after++;
+        return *after == '(';
+    }
+    return false;
+}
+
+static int cmp_typedef_ptr(const void *a, const void *b)
+{
+    const Symbol *sa = *(Symbol *const *)a;
+    const Symbol *sb = *(Symbol *const *)b;
+
+    return strcmp(sa->name, sb->name);
+}
+
+static bool typedef_name_in(Symbol **types, size_t ntypes, const char *name)
+{
+    size_t lo = 0;
+    size_t hi = ntypes;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(types[mid]->name, name);
+        if (c < 0)
+            lo = mid + 1;
+        else if (c > 0)
+            hi = mid;
+        else
+            return true;
+    }
+    return false;
+}
+
+static bool variable_is_function_typedef(const Symbol *s, Symbol **types,
+                                         size_t ntypes)
+{
+    const char *p = s->signature;
+    const char *type_start;
+    const char *rest;
+    const char *vname;
+    bool aggregate = false;
+    char name[256];
+    size_t len;
+    size_t nlen;
+
+    if (!p || !*p)
+        return false;
+    for (;;) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p || (!isalpha((unsigned char)*p) && *p != '_'))
+            return false;
+        type_start = p;
+        while (*p && ident_char((unsigned char)*p))
+            p++;
+        len = (size_t)(p - type_start);
+        if (len == 6 && memcmp(type_start, "struct", 6) == 0) {
+            aggregate = true;
+            continue;
+        }
+        if (len == 5 && memcmp(type_start, "union", 5) == 0) {
+            aggregate = true;
+            continue;
+        }
+        if (len == 4 && memcmp(type_start, "enum", 4) == 0) {
+            aggregate = true;
+            continue;
+        }
+        if (len == 5 && memcmp(type_start, "class", 5) == 0) {
+            aggregate = true;
+            continue;
+        }
+        if (ft_skip_word(type_start, len))
+            continue;
+        if (aggregate)
+            return false;
+        if (len >= sizeof(name))
+            return false;
+        memcpy(name, type_start, len);
+        name[len] = '\0';
+        rest = p;
+        break;
+    }
+
+    nlen = strlen(s->name);
+    vname = rest;
+    while ((vname = strstr(vname, s->name)) != NULL) {
+        if ((vname == rest || !ident_char((unsigned char)vname[-1])) &&
+            !ident_char((unsigned char)vname[nlen]))
+            break;
+        vname++;
+    }
+    if (!vname)
+        return false;
+    for (p = rest; p < vname; p++) {
+        if (*p == '*' || *p == '(')
+            return false;
+    }
+    return typedef_name_in(types, ntypes, name);
+}
+
+static void project_reclassify_function_typedefs(Project *p)
+{
+    Symbol **types;
+    size_t ntypes = 0;
+    size_t i;
+
+    types = xmalloc((p->sym_count ? p->sym_count : 1) * sizeof(*types));
+    for (i = 0; i < p->sym_count; i++) {
+        if (p->syms[i].kind == SYM_TYPEDEF &&
+            typedef_is_function_type(&p->syms[i]))
+            types[ntypes++] = &p->syms[i];
+    }
+    if (ntypes > 1)
+        qsort(types, ntypes, sizeof(*types), cmp_typedef_ptr);
+    if (ntypes > 0) {
+        for (i = 0; i < p->sym_count; i++) {
+            if (p->syms[i].kind == SYM_VARIABLE &&
+                variable_is_function_typedef(&p->syms[i], types, ntypes))
+                p->syms[i].kind = SYM_PROTOTYPE;
+        }
+    }
+    free(types);
 }
 
 static int cmp_symbol(const void *a, const void *b)
@@ -3727,6 +6024,7 @@ void *ud, char **err)
         }
     }
 
+    project_reclassify_function_typedefs(p);
     if (p->sym_count > 1)
     qsort(p->syms, p->sym_count, sizeof(*p->syms), cmp_symbol);
     project_dedup_symbols(p);
@@ -3765,7 +6063,7 @@ void project_free(Project *p)
 /* ------------------------------------------------------------------ */
 
 #define SI_CACHE_MAGIC "SICACH2\0"
-#define SI_CACHE_VERSION 6u
+#define SI_CACHE_VERSION 9u
 
 static bool cache_write(FILE *f, const void *data, size_t len)
 {
@@ -4304,6 +6602,148 @@ static bool qualifier_matches(const Symbol *s, const char *want)
     strcmp(q, want) == 0;
 }
 
+/*
+ * A qualified use can name a method inherited from a base class:
+ *   class cmSystemTools : public cmsys::SystemTools
+ *   cmSystemTools::ReplaceString(...)  ->  SystemTools::ReplaceString
+ * Accept a qualifier that is a suffix of the written one (optionally after
+ * a namespace separator), but not an unrelated class with no relationship.
+ */
+static bool qualifier_related(const Symbol *s, const char *want)
+{
+    char q[256];
+    size_t wl;
+    size_t ql;
+
+    if (!want || !*want)
+        return false;
+    if (!signature_qualifier(s->signature, q, sizeof(q)))
+        return false;
+    if (strcmp(q, want) == 0)
+        return true;
+    wl = strlen(want);
+    ql = strlen(q);
+    if (ql == 0)
+        return false;
+    if (ql < wl && strcmp(want + (wl - ql), q) == 0)
+        return true;
+    if (wl + 2 < ql && q[ql - wl - 2] == ':' &&
+        q[ql - wl - 1] == ':' && strcmp(q + (ql - wl), want) == 0)
+        return true;
+    return false;
+}
+
+/* Length of the common leading directory prefix, ending at a '/'. */
+static size_t dir_prefix_len(const char *a, const char *b)
+{
+    const char *slash;
+    size_t limit;
+    size_t i;
+    size_t best = 0;
+    if (!a || !b)
+    return 0;
+    slash = strrchr(a, '/');
+    limit = slash ? (size_t)(slash - a) + 1 : 0;
+    for (i = 0; i < limit && a[i] && b[i]; i++) {
+        if (a[i] != b[i])
+        break;
+        if (a[i] == '/')
+        best = i + 1;
+    }
+    return best;
+}
+
+static bool rel_is_cpp(const char *rel)
+{
+    const char *dot = rel ? strrchr(rel, '.') : NULL;
+    if (!dot)
+    return false;
+    return str_ieq(dot, ".cc") || str_ieq(dot, ".cpp") ||
+    str_ieq(dot, ".cxx") || str_ieq(dot, ".c++") ||
+    str_ieq(dot, ".hpp") || str_ieq(dot, ".hh") ||
+    str_ieq(dot, ".hxx") || str_ieq(dot, ".h++") ||
+    str_ieq(dot, ".ipp") || str_ieq(dot, ".tpp") ||
+    str_ieq(dot, ".inl");
+}
+
+static bool rel_is_header(const char *rel)
+{
+    const char *dot = rel ? strrchr(rel, '.') : NULL;
+    if (!dot)
+    return false;
+    return str_ieq(dot, ".h") || str_ieq(dot, ".hpp") ||
+    str_ieq(dot, ".hh") || str_ieq(dot, ".hxx") ||
+    str_ieq(dot, ".h++") || str_ieq(dot, ".inl") ||
+    str_ieq(dot, ".inc") || str_ieq(dot, ".ipp") ||
+    str_ieq(dot, ".tpp");
+}
+
+/*
+ * The parser does not model class scope, so an inline member defined in a
+ * header often has no qualifier in its signature:
+ *   class cmSystemTools { static bool GetErrorOccuredFlag() { ... } };
+ * A qualified use `cmSystemTools::GetErrorOccuredFlag()` still belongs to
+ * that member.  Accept an unqualified function when the header's basename
+ * matches the written qualifier's last component (`cmSystemTools.h`,
+ * `cmake.h`).  An unrelated free function in a header with another name must
+ * not capture `ios::in` or `std::set`.
+ */
+static bool qualifier_matches_header(const Project *p, const Symbol *s,
+                                     const char *want)
+{
+    const char *rel;
+    const char *base;
+    const char *dot;
+    const char *last;
+    size_t base_len;
+    char q[256];
+
+    if (!want || !*want || s->file_index < 0 ||
+        (size_t)s->file_index >= p->file_count)
+        return false;
+    if (signature_qualifier(s->signature, q, sizeof(q)))
+        return false;
+    rel = p->files[s->file_index].rel;
+    if (!rel_is_header(rel))
+        return false;
+    base = strrchr(rel, '/');
+    base = base ? base + 1 : rel;
+    dot = strrchr(base, '.');
+    base_len = dot ? (size_t)(dot - base) : strlen(base);
+    last = strrchr(want, ':');
+    last = last ? last + 1 : want;
+    return strlen(last) == base_len &&
+           strncmp(base, last, base_len) == 0;
+}
+
+/*
+* A free function with internal linkage in a .c/.cpp file cannot be called
+* from another translation unit.  Without this check a stray identifier such
+* as pos or ok can resolve to an unrelated static helper in a vendor file.
+* Header static inline functions and static member functions stay eligible.
+*/
+static bool unreachable_internal_symbol(Project *p, const Symbol *s,
+int site_file)
+{
+    const char *sig;
+    char qualifier[256];
+    if (!p || !s || s->file_index == site_file)
+    return false;
+    if (s->file_index < 0 || (size_t)s->file_index >= p->file_count)
+    return false;
+    if (rel_is_header(p->files[s->file_index].rel))
+    return false;
+    sig = s->signature;
+    if (!sig)
+    return false;
+    while (*sig && isspace((unsigned char)*sig))
+    sig++;
+    if (strncmp(sig, "static", 6) != 0 ||
+    (sig[6] != '\0' && !isspace((unsigned char)sig[6])))
+    return false;
+    return !signature_qualifier(s->signature, qualifier, sizeof(qualifier));
+}
+
 static int callable_symbol(Project *p, Symbol **funcs, size_t nfuncs,
 const char *name, int file_index,
 const char *site_qualifier,
@@ -4314,12 +6754,19 @@ const char *caller_qualifier)
     size_t i;
     int first_def = -1;
     int same_file_def = -1;
+    int near_def = -1;
+    size_t near_score = 0;
     int prototype = -1;
     int same_file_proto = -1;
     int q_def[2] = {-1, -1};
     int q_proto[2] = {-1, -1};
+    int q_rel[2] = {-1, -1};
+    int q_header[2] = {-1, -1};
     const char *wants[2];
     int w;
+    const char *site_rel =
+    file_index >= 0 && (size_t)file_index < p->file_count
+    ? p->files[file_index].rel : NULL;
 
     wants[0] = site_qualifier;
     wants[1] = caller_qualifier;
@@ -4333,17 +6780,44 @@ const char *caller_qualifier)
     for (i = lo; i < nfuncs && strcmp(funcs[i]->name, name) == 0; i++) {
         Symbol *s = funcs[i];
         int idx = (int)(s - p->syms);
+        if (unreachable_internal_symbol(p, s, file_index))
+        continue;
         if (s->kind == SYM_FUNCTION) {
             if (first_def < 0)
             first_def = idx;
             if (s->file_index == file_index && same_file_def < 0)
             same_file_def = idx;
+            if (s->file_index != file_index && site_rel &&
+            s->file_index >= 0 &&
+            (size_t)s->file_index < p->file_count) {
+                size_t score = dir_prefix_len(site_rel,
+                p->files[s->file_index].rel);
+                if (score > near_score) {
+                    near_score = score;
+                    near_def = idx;
+                }
+            }
             for (w = 0; w < 2; w++) {
                 if (q_def[w] < 0 && qualifier_matches(s, wants[w]))
                 q_def[w] = idx;
+                if (q_rel[w] < 0 && qualifier_related(s, wants[w]))
+                q_rel[w] = idx;
+                if (q_header[w] < 0 &&
+                    qualifier_matches_header(p, s, wants[w]))
+                q_header[w] = idx;
             }
         } else if (s->kind == SYM_PROTOTYPE)
         {
+            /*
+             * A prototype in another .c/.cpp is not visible across
+             * translation units.  Only same-file declarations and
+             * headers/.inc fragments can declare an external function.
+             */
+            if (s->file_index != file_index &&
+                (s->file_index < 0 ||
+                 (size_t)s->file_index >= p->file_count ||
+                 !rel_is_header(p->files[s->file_index].rel)))
+                continue;
             if (prototype < 0)
             prototype = idx;
             if (s->file_index == file_index && same_file_proto < 0)
@@ -4351,23 +6825,52 @@ const char *caller_qualifier)
             for (w = 0; w < 2; w++) {
                 if (q_proto[w] < 0 && qualifier_matches(s, wants[w]))
                 q_proto[w] = idx;
+                if (q_rel[w] < 0 && qualifier_related(s, wants[w]))
+                q_rel[w] = idx;
+                if (q_header[w] < 0 &&
+                    qualifier_matches_header(p, s, wants[w]))
+                q_header[w] = idx;
             }
         }
     }
     if (q_def[0] >= 0)
     return q_def[0];
-    if (q_def[1] >= 0)
-    return q_def[1];
     if (q_proto[0] >= 0)
     return q_proto[0];
+    if (q_rel[0] >= 0)
+    return q_rel[0];
+    if (q_header[0] >= 0)
+    return q_header[0];
+    /*
+     * An explicit `Qualifier::name` selects a member of that qualifier.
+     * Falling back to a same-named free function in an unrelated file makes
+     * `ios::in` or `std::set` look like calls; only accept the fallback when
+     * no qualifier was written at the use site.
+     */
+    if (site_qualifier && *site_qualifier)
+    return -1;
+    if (q_def[1] >= 0)
+    return q_def[1];
     if (q_proto[1] >= 0)
     return q_proto[1];
+    if (q_rel[1] >= 0)
+    return q_rel[1];
+    if (q_header[1] >= 0)
+    return q_header[1];
     if (same_file_def >= 0)
     return same_file_def;
-    if (first_def >= 0)
-    return first_def;
+    if (near_def >= 0)
+    return near_def;
+    /*
+     * A same-file prototype is visible even when the only definitions of
+     * that name live in unrelated translation units.  Prefer it over such
+     * a definition: zutil.c declares `free` itself, so a call there must
+     * not resolve to an unrelated free() in another directory.
+     */
     if (same_file_proto >= 0)
     return same_file_proto;
+    if (first_def >= 0)
+    return first_def;
     return prototype;
 }
 
@@ -4399,20 +6902,97 @@ char *out, size_t out_size)
     return len > 0;
 }
 
-static bool call_reserved(const char *s, int len)
+static bool call_reserved(const char *s, int len, bool cpp)
 {
-    static const char *const words[] = {
+    static const char *const common[] = {
         "if", "for", "while", "switch", "return", "sizeof", "do",
-        "case", "catch", "throw", "new", "delete", "typeof",
-        "__typeof__", "alignof", "decltype", "static_assert", "assert"
+        "case", "typeof", "__typeof__", "alignof", "static_assert",
+        "assert", "int", "char", "void", "long", "short", "signed",
+        "unsigned", "float", "double", "bool", "_Bool", "const",
+        "volatile", "static", "extern", "register", "inline", "restrict",
+        "_Atomic", "struct", "union", "enum", "typedef", "auto",
+        "asm", "__asm__", "__asm", "_asm", "__volatile__", "__volatile",
+        "__attribute__", "__attribute", "__declspec", "alignas",
+        "void", "char", "short", "int", "long", "float", "double",
+        "signed", "unsigned", "bool", "_Bool", "_Complex",
+        "__aligned", "__aligned__", "__printf", "__printf__",
+        "__scanf", "__scanf__", "__deprecated", "__section",
+        "__packed", "__used", "__maybe_unused"
+        /*
+        * "final"/"override" are contextual in C++ and remain legal
+        * identifiers (openssl registers a static final() handler),
+        * so they must not be filtered here.
+        */
+    };
+    static const char *const cpp_only[] = {
+        "catch", "throw", "new", "delete", "decltype", "class",
+        "typename", "namespace", "using", "template", "virtual",
+        "explicit", "friend", "mutable", "constexpr", "consteval",
+        "constinit", "noexcept", "nullptr"
     };
     size_t i;
-    for (i = 0; i < SI_ARRAY_LEN(words); i++) {
-        size_t n = strlen(words[i]);
-        if ((int)n == len && memcmp(words[i], s, n) == 0)
+
+    for (i = 0; i < SI_ARRAY_LEN(common); i++) {
+        size_t n = strlen(common[i]);
+        if ((int)n == len && memcmp(common[i], s, n) == 0)
+        return true;
+    }
+    if (!cpp)
+    return false;
+    for (i = 0; i < SI_ARRAY_LEN(cpp_only); i++) {
+        size_t n = strlen(cpp_only[i]);
+        if ((int)n == len && memcmp(cpp_only[i], s, n) == 0)
         return true;
     }
     return false;
+}
+
+static int token_function_callee(Project *p, Symbol **funcs, size_t nfuncs,
+const char *src, const Tok *toks, int n, int ti, int file_index,
+const char *caller_qualifier)
+{
+    const Tok *t = &toks[ti];
+    char site_q[256];
+    char *name;
+    int ci;
+
+    /*
+     * `obj.member` and `obj->member` select a member of an object.  The
+     * identifier is never a function value even when an unrelated function
+     * or a C++ member declarator shares its name.
+     */
+    if (ti + 1 < n) {
+        if (tok_is_punct(src, &toks[ti + 1], '.'))
+            return -1;
+        if (tok_is_arrow(src, &toks[ti + 1]))
+            return -1;
+        if (tok_is_punct(src, &toks[ti + 1], '-') && ti + 2 < n &&
+            tok_is_punct(src, &toks[ti + 2], '>'))
+            return -1;
+    }
+
+    /*
+    * A member access such as obj.handler or obj->handler() does not name a
+    * free function.  Without type information the target cannot be selected
+    * reliably, so it is not a call or reference edge (same rule as before
+    * file-scope initializer support was added).
+    */
+    if (ti > 0 && tok_is_punct(src, &toks[ti - 1], '.'))
+    return -1;
+    if (ti > 0 && tok_is_arrow(src, &toks[ti - 1]))
+    return -1;
+    if (ti > 1 && tok_is_punct(src, &toks[ti - 1], '>') &&
+    tok_is_punct(src, &toks[ti - 2], '-'))
+    return -1;
+    if (call_reserved(src + t->start, t->len,
+    rel_is_cpp(p->files[file_index].rel)))
+    return -1;
+    call_site_qualifier(src, toks, ti, site_q, sizeof(site_q));
+    name = xstrndup(src + t->start, (size_t)t->len);
+    ci = callable_symbol(p, funcs, nfuncs, name, file_index, site_q,
+    caller_qualifier);
+    free(name);
+    return ci;
 }
 
 static bool int_contains(const IntList *l, int value)
@@ -4503,41 +7083,1088 @@ const char *name)
 }
 
 /*
-* Build a real call graph from call expressions inside function bodies.
-* This deliberately does not use every identifier reference: a variable
-* named like a function must not become a call edge.
+ * True when a file-scope variable with this name is declared in the same
+ * translation unit.  A variable in an unrelated file cannot shadow a
+ * function here.  The project-wide lookup used to hide registration sites
+ * such as '.flush = flush' whenever some other file happened to declare a
+ * variable named flush (zlib keeps K&R parameter declarations at file
+ * scope, for example).  That suppressed a real [ref] edge and made CALL
+ * FLOW depend on unrelated files.
+ */
+static bool global_variable_in_file(Symbol **vars, size_t nvars,
+const char *name, int file_index)
+{
+    size_t lo = 0;
+    size_t hi = nvars;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(vars[mid]->name, name);
+        if (c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (; lo < nvars && strcmp(vars[lo]->name, name) == 0; lo++) {
+        if (vars[lo]->file_index == file_index)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Resolve a variable use inside a function body the way C scoping does for
+ * the declarations we can see: the same translation unit first, then a
+ * header (its declarations are included transitively).  A variable defined
+ * in an unrelated .c file cannot shadow the name, otherwise a static
+ * "debug" in one driver swallows every "&debug" reference in the tree.
+ */
+static int lookup_visible_variable(Project *p, Symbol **vars, size_t nvars,
+const char *name, int file_index)
+{
+    size_t lo = 0;
+    size_t hi = nvars;
+    int header = -1;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (strcmp(vars[mid]->name, name) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (; lo < nvars && strcmp(vars[lo]->name, name) == 0; lo++) {
+        if (vars[lo]->file_index == file_index)
+            return (int)(vars[lo] - p->syms);
+        if (header < 0 &&
+            rel_is_header(p->files[vars[lo]->file_index].rel))
+            header = (int)(vars[lo] - p->syms);
+    }
+    return header;
+}
+
+typedef struct {
+    const char *name;
+    int len;
+} LocalName;
+
+typedef struct {
+    LocalName *slots;
+    size_t cap;
+    size_t count;
+} LocalNames;
+
+static uint32_t local_name_hash(const char *s, int len)
+{
+    uint32_t h = 2166136261u;
+    int i;
+    for (i = 0; i < len; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void local_names_clear(LocalNames *set)
+{
+    if (set->slots && set->cap)
+        memset(set->slots, 0, set->cap * sizeof(*set->slots));
+    set->count = 0;
+}
+
+static void local_names_free(LocalNames *set)
+{
+    free(set->slots);
+    set->slots = NULL;
+    set->cap = 0;
+    set->count = 0;
+}
+
+static bool local_names_has(const LocalNames *set, const char *name, int len)
+{
+    size_t mask;
+    size_t pos;
+
+    if (!set->slots || !set->cap || len <= 0)
+        return false;
+    mask = set->cap - 1;
+    pos = local_name_hash(name, len) & mask;
+    while (set->slots[pos].name) {
+        if (set->slots[pos].len == len &&
+            memcmp(set->slots[pos].name, name, (size_t)len) == 0)
+            return true;
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+
+static void local_names_rehash(LocalNames *set)
+{
+    LocalName *old = set->slots;
+    size_t old_cap = set->cap;
+    size_t i;
+
+    set->cap = old_cap ? old_cap * 2 : 64;
+    set->slots = xcalloc(set->cap, sizeof(*set->slots));
+    set->count = 0;
+    for (i = 0; i < old_cap; i++) {
+        if (old[i].name) {
+            size_t mask = set->cap - 1;
+            size_t pos = local_name_hash(old[i].name, old[i].len) & mask;
+            while (set->slots[pos].name)
+                pos = (pos + 1) & mask;
+            set->slots[pos] = old[i];
+            set->count++;
+        }
+    }
+    free(old);
+}
+
+static void local_names_add(LocalNames *set, const char *name, int len)
+{
+    size_t mask;
+    size_t pos;
+
+    if (len <= 0 || local_names_has(set, name, len))
+        return;
+    if (!set->slots || set->count * 3 >= set->cap * 2)
+        local_names_rehash(set);
+    mask = set->cap - 1;
+    pos = local_name_hash(name, len) & mask;
+    while (set->slots[pos].name)
+        pos = (pos + 1) & mask;
+    set->slots[pos].name = name;
+    set->slots[pos].len = len;
+    set->count++;
+}
+
+static bool local_word_is(const char *src, const Tok *t, const char *word)
+{
+    size_t n = strlen(word);
+    return t->kind == TK_IDENT && (size_t)t->len == n &&
+           memcmp(src + t->start, word, n) == 0;
+}
+
+static bool local_builtin_type(const char *src, const Tok *t)
+{
+    static const char *const words[] = {
+        "void", "char", "short", "int", "long", "float", "double",
+        "signed", "unsigned", "bool", "_Bool", "auto", "size_t",
+        "ssize_t", "ptrdiff_t", "wchar_t", "char16_t", "char32_t",
+        "__signed__", "__int128", "__auto_type", "__typeof__", "typeof",
+        "decltype"
+    };
+    size_t i;
+    for (i = 0; i < SI_ARRAY_LEN(words); i++) {
+        if (local_word_is(src, t, words[i]))
+            return true;
+    }
+    return false;
+}
+
+static bool local_type_name(Project *p, Symbol **types, size_t ntypes,
+const char *src, const Tok *t)
+{
+    char *name;
+    bool found;
+
+    if (local_builtin_type(src, t))
+        return true;
+    if (t->len > 2 && memcmp(src + t->start + t->len - 2, "_t", 2) == 0)
+        return true;
+    name = xstrndup(src + t->start, (size_t)t->len);
+    found = lookup_global_variable(p, types, ntypes, name) >= 0;
+    free(name);
+    return found;
+}
+
+static bool local_qualifier(const char *src, const Tok *t)
+{
+    static const char *const words[] = {
+        "const", "volatile", "restrict", "__restrict", "__restrict__",
+        "static", "extern", "register", "inline", "__inline",
+        "__inline__", "_Atomic", "__extension__", "constexpr",
+        "consteval", "constinit", "mutable", "thread_local",
+        "_Thread_local"
+    };
+    size_t i;
+    for (i = 0; i < SI_ARRAY_LEN(words); i++) {
+        if (local_word_is(src, t, words[i]))
+            return true;
+    }
+    return false;
+}
+
+static bool local_attribute(const char *src, const Tok *t)
+{
+    return local_word_is(src, t, "__attribute__") ||
+           local_word_is(src, t, "__attribute") ||
+           local_word_is(src, t, "__declspec") ||
+           local_word_is(src, t, "alignas") ||
+           local_word_is(src, t, "_Alignas");
+}
+
+static int local_skip_group(const char *src, const Tok *toks, int n, int i,
+int end)
+{
+    char open;
+    char close;
+    int depth = 0;
+
+    (void)n;
+    if (i >= end)
+        return end;
+    if (tok_is_punct(src, &toks[i], '(')) {
+        open = '(';
+        close = ')';
+    } else if (tok_is_punct(src, &toks[i], '[')) {
+        open = '[';
+        close = ']';
+    } else if (tok_is_punct(src, &toks[i], '{')) {
+        open = '{';
+        close = '}';
+    } else {
+        return i;
+    }
+    for (; i < end; i++) {
+        if (tok_is_punct(src, &toks[i], open))
+            depth++;
+        else if (tok_is_punct(src, &toks[i], close)) {
+            depth--;
+            if (depth == 0)
+                return i + 1;
+        }
+    }
+    return end;
+}
+
+/*
+ * An all-uppercase identifier between the type and the declarator is a
+ * macro qualifier in practice: FAR, WINAPI, ZEXPORT, DECLSPEC_ALIGN, ...
+ * Only accept it when a declarator follows, so `MAX = 1` is untouched.
+ */
+static bool local_type_macro(const char *src, const Tok *toks, int n, int i,
+int end)
+{
+    int k;
+    int next;
+
+    (void)n;
+    if (toks[i].kind != TK_IDENT || toks[i].len < 2)
+        return false;
+    for (k = 0; k < toks[i].len; k++) {
+        unsigned char c = (unsigned char)src[toks[i].start + k];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    }
+    next = i + 1;
+    while (next < end && toks[next].kind == TK_PREPROC)
+        next++;
+    if (next >= end)
+        return false;
+    return toks[next].kind == TK_IDENT ||
+           tok_is_punct(src, &toks[next], '*') ||
+           tok_is_punct(src, &toks[next], '&') ||
+           tok_is_punct(src, &toks[next], '(');
+}
+
+static int local_skip_prefix(Project *p, Symbol **types, size_t ntypes,
+const char *src, const Tok *toks, int n, int i, int end, bool *ok)
+{
+    (void)n;
+    *ok = false;
+    while (i < end) {
+        if (toks[i].kind == TK_PREPROC) {
+            i++;
+            continue;
+        }
+        if (local_qualifier(src, &toks[i])) {
+            i++;
+            continue;
+        }
+        if (local_attribute(src, &toks[i]) && i + 1 < end &&
+            tok_is_punct(src, &toks[i + 1], '(')) {
+            i = local_skip_group(src, toks, n, i + 1, end);
+            continue;
+        }
+        if (tok_is_punct(src, &toks[i], '[') && i + 1 < end &&
+            tok_is_punct(src, &toks[i + 1], '[')) {
+            i = local_skip_group(src, toks, n, i, end);
+            continue;
+        }
+        break;
+    }
+    if (i >= end)
+        return i;
+    if (local_word_is(src, &toks[i], "struct") ||
+        local_word_is(src, &toks[i], "union") ||
+        local_word_is(src, &toks[i], "enum") ||
+        local_word_is(src, &toks[i], "class")) {
+        i++;
+        if (i < end && toks[i].kind == TK_IDENT)
+            i++;
+        *ok = true;
+        return i;
+    }
+    if (local_word_is(src, &toks[i], "typeof") ||
+        local_word_is(src, &toks[i], "__typeof__") ||
+        local_word_is(src, &toks[i], "decltype")) {
+        i++;
+        if (i < end && tok_is_punct(src, &toks[i], '('))
+            i = local_skip_group(src, toks, n, i, end);
+        *ok = true;
+        return i;
+    }
+    if (local_builtin_type(src, &toks[i]) ||
+        (toks[i].kind == TK_IDENT &&
+         local_type_name(p, types, ntypes, src, &toks[i]))) {
+        i++;
+        for (;;) {
+            while (i < end &&
+                   (local_builtin_type(src, &toks[i]) ||
+                    local_qualifier(src, &toks[i])))
+                i++;
+            /* C++ template argument list after a type name. */
+            if (i < end && tok_is_punct(src, &toks[i], '<')) {
+                int depth = 0;
+                while (i < end) {
+                    if (tok_is_punct(src, &toks[i], '<'))
+                        depth++;
+                    else if (tok_is_punct(src, &toks[i], '>')) {
+                        depth--;
+                        if (depth <= 0) {
+                            i++;
+                            break;
+                        }
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (i < end && local_type_macro(src, toks, n, i, end)) {
+                i++;
+                continue;
+            }
+            break;
+        }
+        *ok = true;
+        return i;
+    }
+    if (toks[i].kind == TK_IDENT) {
+        int next = i + 1;
+        while (next < end && toks[next].kind == TK_PREPROC)
+            next++;
+        /*
+         * Unknown typedefs are common in embedded code.  Treat the leading
+         * identifier as a type only when a declarator follows it, not when
+         * this looks like an expression statement.  Continue over builtin
+         * words and type macros so `vector unsigned char zero` names zero,
+         * not the first keyword after vector.
+         */
+        if (next < end && (toks[next].kind == TK_IDENT ||
+            tok_is_punct(src, &toks[next], '*') ||
+            tok_is_punct(src, &toks[next], '&') ||
+            tok_is_scope(src, &toks[next]))) {
+            i++;
+            for (;;) {
+                if (i < end && tok_is_scope(src, &toks[i])) {
+                    i++;
+                    if (i < end && toks[i].kind == TK_IDENT)
+                        i++;
+                    continue;
+                }
+                if (i < end &&
+                    (local_builtin_type(src, &toks[i]) ||
+                     local_qualifier(src, &toks[i]) ||
+                     local_type_macro(src, toks, n, i, end))) {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            *ok = true;
+            return i;
+        }
+    }
+    return i;
+}
+
+static void local_note_declarator(Project *p, Symbol **types, size_t ntypes,
+const char *src, const Tok *toks, int n, int start, int end,
+bool has_type, LocalNames *set)
+{
+    int i = start;
+    bool ok = true;
+    bool pointer_prefix = false;
+
+    if (has_type)
+        i = local_skip_prefix(p, types, ntypes, src, toks, n, i, end, &ok);
+    if (!ok || i >= end)
+        return;
+    /*
+     * A later declarator has no type prefix of its own:
+     *   int x, *callback;
+     * `has_type` is false for `*callback`, so the pointer marker must be
+     * skipped here as well; otherwise only `x` is remembered as a local and
+     * a function named `callback` keeps receiving false [ref] edges.
+     */
+    while (i < end) {
+        if (local_qualifier(src, &toks[i])) {
+            i++;
+        } else if (local_attribute(src, &toks[i]) && i + 1 < end &&
+                   tok_is_punct(src, &toks[i + 1], '(')) {
+            i = local_skip_group(src, toks, n, i + 1, end);
+        } else if (tok_is_punct(src, &toks[i], '*') ||
+                   tok_is_punct(src, &toks[i], '&') ||
+                   tok_is_punct(src, &toks[i], '^')) {
+            pointer_prefix = true;
+            i++;
+        } else if (has_type && tok_is_punct(src, &toks[i], '{')) {
+            i = local_skip_group(src, toks, n, i, end);
+        } else {
+            break;
+        }
+    }
+    if (i >= end)
+        return;
+    if (tok_is_punct(src, &toks[i], '(')) {
+        int close = local_skip_group(src, toks, n, i, end);
+        int k;
+        int name = -1;
+        bool saw_pointer = pointer_prefix;
+        for (k = i + 1; k < close; k++) {
+            int next;
+            if (tok_is_punct(src, &toks[k], '*') ||
+                tok_is_punct(src, &toks[k], '&') ||
+                tok_is_punct(src, &toks[k], '^')) {
+                saw_pointer = true;
+                continue;
+            }
+            if (toks[k].kind != TK_IDENT)
+                continue;
+            if (local_qualifier(src, &toks[k]) ||
+                local_builtin_type(src, &toks[k]))
+                continue;
+            next = k + 1;
+            while (next < end && toks[next].kind == TK_PREPROC)
+                next++;
+            /*
+             * (*fp)(...) declares a function pointer; (*f(...))(...) is a
+             * function returning a pointer, not a local variable.  A bare
+             * identifier group such as `take(handler)` or `Type(handler)`
+             * is an argument list, not a declarator, and must not shadow
+             * the function value passed there.
+             */
+            if (next < end && tok_is_punct(src, &toks[next], '('))
+                continue;
+            if (!saw_pointer)
+                continue;
+            name = k;
+            break;
+        }
+        if (name >= 0)
+            local_names_add(set, src + toks[name].start, toks[name].len);
+        return;
+    }
+    if (toks[i].kind == TK_IDENT) {
+        int next = i + 1;
+        while (next < end && toks[next].kind == TK_PREPROC)
+            next++;
+        if (next < end && tok_is_punct(src, &toks[next], '('))
+            return; /* local function declaration, not a variable */
+        if (local_qualifier(src, &toks[i]) ||
+            local_builtin_type(src, &toks[i]))
+            return;
+        local_names_add(set, src + toks[i].start, toks[i].len);
+    }
+}
+
+static void local_collect_range(Project *p, Symbol **types, size_t ntypes,
+const char *src, const Tok *toks, int n, int start, int end,
+LocalNames *set)
+{
+    int i = start;
+    int paren = 0;
+    int brack = 0;
+    int brace = 0;
+    int seg = start;
+    bool first = true;
+
+    while (i < end && toks[i].kind == TK_PREPROC)
+        i++;
+    if (i >= end)
+        return;
+    if (local_word_is(src, &toks[i], "case") ||
+        local_word_is(src, &toks[i], "default")) {
+        while (i < end && !tok_is_punct(src, &toks[i], ':'))
+            i++;
+        if (i < end)
+            i++;
+        start = seg = i;
+        if (i >= end)
+            return;
+    } else if (toks[i].kind == TK_IDENT && i + 1 < end &&
+               tok_is_punct(src, &toks[i + 1], ':')) {
+        i += 2;
+        start = seg = i;
+        if (i >= end)
+            return;
+    }
+    /*
+     * `goto target;` and `return value;` are not declarations.  Without
+     * this check the leading keyword is treated as a type and the operand
+     * becomes a local name, shadowing calls to functions of the same name.
+     */
+    if (local_word_is(src, &toks[i], "goto") ||
+        local_word_is(src, &toks[i], "return") ||
+        local_word_is(src, &toks[i], "throw") ||
+        local_word_is(src, &toks[i], "co_return") ||
+        local_word_is(src, &toks[i], "co_yield") ||
+        local_word_is(src, &toks[i], "delete"))
+        return;
+    /*
+     * A declaration may live in a control-flow condition:
+     *   for (struct list *p = head; ...)
+     *   if (const char *value = get())
+     *   while (auto item = queue.pop())
+     * Skip the keyword and '(' so the leading type is recognized.
+     */
+    if ((local_word_is(src, &toks[i], "for") ||
+         local_word_is(src, &toks[i], "if") ||
+         local_word_is(src, &toks[i], "while") ||
+         local_word_is(src, &toks[i], "switch")) &&
+        i + 1 < end && tok_is_punct(src, &toks[i + 1], '(')) {
+        i += 2;
+        start = seg = i;
+    }
+    for (; i < end; i++) {
+        if (toks[i].kind == TK_PREPROC)
+            continue;
+        if (tok_is_punct(src, &toks[i], '(')) {
+            paren++;
+        } else if (tok_is_punct(src, &toks[i], ')') && paren > 0) {
+            paren--;
+        } else if (tok_is_punct(src, &toks[i], '[')) {
+            brack++;
+        } else if (tok_is_punct(src, &toks[i], ']') && brack > 0) {
+            brack--;
+        } else if (tok_is_punct(src, &toks[i], '{')) {
+            brace++;
+        } else if (tok_is_punct(src, &toks[i], '}') && brace > 0) {
+            brace--;
+        } else if (tok_is_punct(src, &toks[i], ',') && paren == 0 &&
+                   brack == 0 && brace == 0) {
+            local_note_declarator(p, types, ntypes, src, toks, n, seg, i,
+                                  first, set);
+            first = false;
+            seg = i + 1;
+        }
+    }
+    local_note_declarator(p, types, ntypes, src, toks, n, seg, end, first,
+                          set);
+}
+
+static bool local_segment_is_bare_name(const char *src, const Tok *toks,
+int start, int end)
+{
+    int i;
+    int idents = 0;
+
+    for (i = start; i < end; i++) {
+        if (toks[i].kind != TK_IDENT || local_qualifier(src, &toks[i]))
+            continue;
+        idents++;
+    }
+    return idents == 1;
+}
+
+static bool token_is_aggregate_keyword(const char *src, const Tok *t)
+{
+    return local_word_is(src, t, "struct") ||
+           local_word_is(src, t, "union") ||
+           local_word_is(src, t, "enum") ||
+           local_word_is(src, t, "class");
+}
+
+/*
+ * Return the index of the '}' that closes this aggregate definition, or -1
+ * when the tokens describe a use of an aggregate type rather than a
+ * definition (`struct S *p`, `sizeof(struct S)`, a compound literal, ...).
+ * Only a definition body contains member declarations; those names must not
+ * be mistaken for locals or function values.
+ */
+static int aggregate_definition_end(const char *src, const Tok *toks, int n,
+                                    int i)
+{
+    int j = i + 1;
+
+    if (i < 0 || i >= n || toks[i].kind != TK_IDENT)
+        return -1;
+    while (j < n) {
+        if (toks[j].kind == TK_PREPROC) {
+            j++;
+            continue;
+        }
+        if (local_attribute(src, &toks[j]) && j + 1 < n &&
+            tok_is_punct(src, &toks[j + 1], '(')) {
+            j = local_skip_group(src, toks, n, j + 1, n);
+            continue;
+        }
+        if (toks[j].kind == TK_IDENT) {
+            j++;
+            continue;
+        }
+        if (tok_is_scope(src, &toks[j]) ||
+            tok_is_punct(src, &toks[j], ':') ||
+            tok_is_punct(src, &toks[j], ',') ||
+            tok_is_punct(src, &toks[j], '*') ||
+            tok_is_punct(src, &toks[j], '&')) {
+            j++;
+            continue;
+        }
+        break;
+    }
+    if (j < n && tok_is_punct(src, &toks[j], '{'))
+        return tok_matching_brace(src, toks, n, j);
+    return -1;
+}
+
+/*
+ * True when a statement from `start` to `end` contains a top-level
+ * assignment.  A following `{` is then an initializer (or compound literal),
+ * not a nested block: its commas and braces separate initializer elements,
+ * not declarations.
+ */
+static bool local_range_has_equal(const char *src, const Tok *toks,
+int start, int end)
+{
+    int i;
+    int paren = 0;
+    int brack = 0;
+
+    for (i = start; i < end; i++) {
+        if (toks[i].kind == TK_PREPROC)
+            continue;
+        if (tok_is_punct(src, &toks[i], '(')) {
+            paren++;
+        } else if (tok_is_punct(src, &toks[i], ')')) {
+            if (paren > 0)
+                paren--;
+        } else if (tok_is_punct(src, &toks[i], '[')) {
+            brack++;
+        } else if (tok_is_punct(src, &toks[i], ']')) {
+            if (brack > 0)
+                brack--;
+        } else if (paren == 0 && brack == 0 &&
+                   tok_is_punct(src, &toks[i], '=')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void local_scan_function(Project *p, Symbol **types, size_t ntypes,
+const char *src, const Tok *toks, int n, int open, const char *fn_name,
+LocalNames *set)
+{
+    int close = tok_matching_brace(src, toks, n, open);
+    int pclose = -1;
+    int popen = -1;
+    int i;
+
+    local_names_clear(set);
+    /*
+     * Prefer the '(' that follows the defined function name.  A parameter
+     * list may be followed by annotation macros whose own parentheses would
+     * otherwise be mistaken for the parameters:
+     *   ... size_t size EXT2FS_ATTR((unused)), errcode_t error)
+     * The fallback keeps the old last-pair heuristic for constructs whose
+     * name token is not recognizable (for example operator overloads).
+     */
+    if (fn_name && *fn_name) {
+        const char *base = strrchr(fn_name, ':');
+        size_t base_len;
+        if (base && base[1])
+            base++;
+        else
+            base = fn_name;
+        if (*base == '~')
+            base++;
+        base_len = strlen(base);
+        if (base_len && strncmp(base, "operator", 8) != 0) {
+            for (i = open - 1; i >= 0; i--) {
+                int j;
+                int end;
+                if (toks[i].kind != TK_IDENT ||
+                    (size_t)toks[i].len != base_len ||
+                    memcmp(src + toks[i].start, base, base_len) != 0)
+                    continue;
+                j = i + 1;
+                while (j < open && toks[j].kind == TK_PREPROC)
+                    j++;
+                if (j >= open || !tok_is_punct(src, &toks[j], '('))
+                    break;
+                end = local_skip_group(src, toks, n, j, open);
+                if (end > j + 1 && end <= open &&
+                    tok_is_punct(src, &toks[end - 1], ')')) {
+                    popen = j;
+                    pclose = end - 1;
+                }
+                break;
+            }
+        }
+    }
+    if (pclose < 0) {
+        for (i = open - 1; i >= 0; i--) {
+            if (tok_is_punct(src, &toks[i], ')')) {
+                pclose = i;
+                break;
+            }
+        }
+    }
+    if (pclose >= 0 && popen < 0) {
+        int depth = 0;
+        for (i = pclose; i >= 0; i--) {
+            if (tok_is_punct(src, &toks[i], ')')) {
+                depth++;
+            } else if (tok_is_punct(src, &toks[i], '(')) {
+                depth--;
+                if (depth == 0) {
+                    popen = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (popen >= 0 && pclose > popen) {
+        int seg = popen + 1;
+        int paren = 0;
+        int brack = 0;
+        int brace = 0;
+        for (i = popen + 1; i <= pclose; i++) {
+            bool split = i == pclose;
+            if (i < pclose) {
+                if (tok_is_punct(src, &toks[i], '(')) {
+                    paren++;
+                } else if (tok_is_punct(src, &toks[i], ')') && paren > 0) {
+                    paren--;
+                } else if (tok_is_punct(src, &toks[i], '[')) {
+                    brack++;
+                } else if (tok_is_punct(src, &toks[i], ']') && brack > 0) {
+                    brack--;
+                } else if (tok_is_punct(src, &toks[i], '{')) {
+                    brace++;
+                } else if (tok_is_punct(src, &toks[i], '}') && brace > 0) {
+                    brace--;
+                }
+                split = tok_is_punct(src, &toks[i], ',') && paren == 0 &&
+                        brack == 0 && brace == 0;
+            }
+            if (split) {
+                /*
+                 * Every prototype parameter carries its own type, unlike a
+                 * continuation such as `int a, b`.  Bare K&R identifier
+                 * lists do not, so fall back for a lone identifier.
+                 */
+                bool has_type = !local_segment_is_bare_name(src, toks, seg,
+                                                            i);
+                local_note_declarator(p, types, ntypes, src, toks, n, seg,
+                                      i, has_type, set);
+                seg = i + 1;
+            }
+        }
+    }
+    if (close < 0)
+        close = n;
+    {
+        int stmt = open + 1;
+        int paren = 0;
+        int brack = 0;
+        int init = 0;
+        for (i = open + 1; i < close; i++) {
+            int aggregate_end;
+            if (toks[i].kind == TK_PREPROC)
+                continue;
+            /*
+             * Do not split at member ';' tokens inside a local aggregate
+             * definition.  Each member would otherwise be remembered as a
+             * function-local name, hiding real calls to same-named functions
+             * for the rest of the body.
+             */
+            if (toks[i].kind == TK_IDENT &&
+                token_is_aggregate_keyword(src, &toks[i]) &&
+                (aggregate_end = aggregate_definition_end(src, toks, n, i)) > i &&
+                aggregate_end < close) {
+                i = aggregate_end;
+                continue;
+            }
+            if (tok_is_punct(src, &toks[i], '(')) {
+                paren++;
+            } else if (tok_is_punct(src, &toks[i], ')') && paren > 0) {
+                paren--;
+            } else if (tok_is_punct(src, &toks[i], '[')) {
+                brack++;
+            } else if (tok_is_punct(src, &toks[i], ']') && brack > 0) {
+                brack--;
+            } else if (tok_is_punct(src, &toks[i], '{')) {
+                if (init > 0) {
+                    init++;
+                } else if (paren > 0 || brack > 0 ||
+                           local_range_has_equal(src, toks, stmt, i)) {
+                    /*
+                     * `Type table[] = { {..., handler}, ... };` is one
+                     * declaration.  The same holds for a compound literal
+                     * passed as an argument: `f(&(struct slot){"H", handler})`.
+                     * Splitting at those braces would collect `handler` as a
+                     * local and hide later calls to that function.
+                     */
+                    init = 1;
+                } else {
+                    local_collect_range(p, types, ntypes, src, toks, n, stmt,
+                                        i, set);
+                    stmt = i + 1;
+                }
+            } else if (tok_is_punct(src, &toks[i], '}')) {
+                if (init > 0) {
+                    init--;
+                } else {
+                    local_collect_range(p, types, ntypes, src, toks, n, stmt,
+                                        i, set);
+                    stmt = i + 1;
+                }
+            } else if (init == 0 && paren == 0 && brack == 0 &&
+                       tok_is_punct(src, &toks[i], ';')) {
+                local_collect_range(p, types, ntypes, src, toks, n, stmt, i,
+                                    set);
+                stmt = i + 1;
+            }
+        }
+        local_collect_range(p, types, ntypes, src, toks, n, stmt, close, set);
+    }
+}
+
+/*
+* Build a real call graph from call expressions inside function bodies and
+* function-valued references in file-scope initializers.  This deliberately
+* does not use every identifier reference: a variable named like a function
+* must not become a call edge.
 *
-* It also records global-variable uses inside functions.  Local variables
-* are deliberately approximate here; the editor's LocalVar table refines
-* shadowing for the active file.
+* It also records global-variable uses inside functions.  Local parameters
+* and declarations are collected approximately so they shadow project-wide
+* function names; the editor's LocalVar table refines this for the active
+* file.
 */
+/*
+ * A call can be split by mutually exclusive preprocessor branches:
+ *   opt = getopt32long
+ * #else
+ *   opt = getopt32
+ * #endif
+ *       (argv, ...);
+ * Each branch names a callee; the shared argument list follows the
+ * conditional group.  Accept the edge only when the group is followed
+ * directly by '(' and no branch contains a completed statement.
+ */
+static bool split_conditional_call(const char *src, const Lexer *lx, int ident)
+{
+    int depth = 0;
+    int j;
+
+    if (ident + 1 >= lx->count || lx->toks[ident + 1].kind != TK_PREPROC)
+        return false;
+    for (j = ident + 1; j < lx->count && j < ident + 256; j++) {
+        const Tok *t = &lx->toks[j];
+
+        if (t->kind == TK_PREPROC) {
+            if (tok_preproc_is(src, t, "if") ||
+                tok_preproc_is(src, t, "ifdef") ||
+                tok_preproc_is(src, t, "ifndef")) {
+                depth++;
+            } else if (tok_preproc_is(src, t, "endif")) {
+                if (depth > 0)
+                    depth--;
+                if (depth == 0) {
+                    int k = j + 1;
+                    return k < lx->count &&
+                           lx->toks[k].kind == TK_PUNCT &&
+                           src[lx->toks[k].start] == '(';
+                }
+            }
+            continue;
+        }
+        if (t->kind == TK_PUNCT) {
+            char c = src[t->start];
+            if (c == ';' || c == '{' || c == '}' || c == '(')
+                return false;
+        }
+    }
+    return false;
+}
+
+static bool token_starts_call(const char *src, const Lexer *lx, int ti)
+{
+    if (ti + 1 < lx->count && lx->toks[ti + 1].kind == TK_PUNCT &&
+        src[lx->toks[ti + 1].start] == '(')
+        return true;
+    return split_conditional_call(src, lx, ti);
+}
+
+/*
+ * A goto target shares the ordinary identifier namespace with functions but
+ * is not a function value.  The local-name scanner used to record `goto
+ * target;` as a local declaration, which then shadowed a real call to a
+ * function named `target` in the same body (busybox ash's cdcmd/docd is the
+ * canonical example).
+ */
+static bool token_is_goto_target(const char *src, const Lexer *lx, int ti)
+{
+    int j = ti - 1;
+
+    while (j >= 0 && lx->toks[j].kind == TK_PREPROC)
+        j--;
+    return j >= 0 && local_word_is(src, &lx->toks[j], "goto");
+}
+
+/*
+ * Labels and GNU-style initializer designators are written `name:`.  They
+ * are not references to a function that happens to use the same name.  A
+ * ternary's true branch (`cond ? fn : other`) is a function value, so only
+ * skip when the colon starts a label/designator position.
+ */
+static bool token_is_label_or_designator(const char *src, const Lexer *lx,
+                                         int ti)
+{
+    const Tok *t = &lx->toks[ti];
+    int j = ti - 1;
+
+    if (ti + 1 >= lx->count ||
+        !tok_is_punct(src, &lx->toks[ti + 1], ':'))
+        return false;
+    if (ti + 2 < lx->count && tok_is_punct(src, &lx->toks[ti + 2], ':'))
+        return false;
+    while (j >= 0 && lx->toks[j].kind == TK_PREPROC)
+        j--;
+    if (j >= 0 && tok_is_punct(src, &lx->toks[j], '?'))
+        return false;
+    if (j < 0 || lx->toks[j].line < t->line)
+        return true;
+    return tok_is_punct(src, &lx->toks[j], ';') ||
+           tok_is_punct(src, &lx->toks[j], '{') ||
+           tok_is_punct(src, &lx->toks[j], '}') ||
+           tok_is_punct(src, &lx->toks[j], ',') ||
+           tok_is_punct(src, &lx->toks[j], ':');
+}
+
+/*
+ * A function is not assignable, so `name = value` is never a function
+ * reference.  The lexer keeps `==` as a single token, so only a lone '='
+ * reaches this check.
+ */
+static bool token_is_assignment_lhs(const char *src, const Lexer *lx, int ti)
+{
+    int j = ti + 1;
+
+    while (j < lx->count && lx->toks[j].kind == TK_PREPROC)
+        j++;
+    return j < lx->count && tok_is_punct(src, &lx->toks[j], '=');
+}
+
+/*
+ * The identifier after struct/union/enum/class names the tag.  A tag is a
+ * type, not a function value, even when a same-named function exists:
+ *   struct nv50_disp *disp = nv50_disp(dev);
+ */
+static bool token_is_aggregate_tag(const char *src, const Lexer *lx, int ti)
+{
+    int j = ti - 1;
+
+    while (j >= 0 && lx->toks[j].kind == TK_PREPROC)
+        j--;
+    return j >= 0 && token_is_aggregate_keyword(src, &lx->toks[j]);
+}
+
+/*
+ * A macro defined earlier in the same file replaces the identifier before
+ * the parser ever sees a function.  Without include tracking, only same-file
+ * definitions are safe to apply; a header macro could belong to an unrelated
+ * translation unit.
+ */
+static bool token_is_same_file_macro(Symbol **macros, size_t nmacros,
+const char *src, const Tok *t, int file_index)
+{
+    size_t lo = 0;
+    size_t hi = nmacros;
+    int len = t->len;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strncmp(macros[mid]->name, src + t->start, (size_t)len);
+        if (c == 0 && macros[mid]->name[len] != '\0')
+            c = 1;
+        if (c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (; lo < nmacros; lo++) {
+        Symbol *m = macros[lo];
+        if (strncmp(m->name, src + t->start, (size_t)len) != 0 ||
+            m->name[len] != '\0')
+            break;
+        if (m->file_index == file_index && m->line <= t->line)
+            return true;
+    }
+    return false;
+}
+
 static bool build_call_graph(Project *p, CallGraph *g,
 ProjectProgress progress, void *ud)
 {
     size_t fi;
     Symbol **vars = NULL;
     Symbol **funcs = NULL;
+    Symbol **macros = NULL;
+    Symbol **types = NULL;
     size_t nvars = 0;
     size_t nfuncs = 0;
+    size_t nmacros = 0;
+    size_t ntypes = 0;
     size_t vi;
+    LocalNames locals;
+    int locals_owner = -1;
 
     memset(g, 0, sizeof(*g));
+    memset(&locals, 0, sizeof(locals));
 
     /* Build name-sorted tables for O(log n) variable/function lookups. */
     if (p->sym_count) {
         vars = xmalloc(p->sym_count * sizeof(*vars));
         funcs = xmalloc(p->sym_count * sizeof(*funcs));
+        macros = xmalloc(p->sym_count * sizeof(*macros));
+        types = xmalloc(p->sym_count * sizeof(*types));
         for (vi = 0; vi < p->sym_count; vi++) {
             if (p->syms[vi].kind == SYM_VARIABLE)
             vars[nvars++] = &p->syms[vi];
             else if (p->syms[vi].kind == SYM_FUNCTION ||
             p->syms[vi].kind == SYM_PROTOTYPE)
             funcs[nfuncs++] = &p->syms[vi];
+            else if (p->syms[vi].kind == SYM_MACRO)
+            macros[nmacros++] = &p->syms[vi];
+            else if (p->syms[vi].kind == SYM_STRUCT ||
+            p->syms[vi].kind == SYM_UNION ||
+            p->syms[vi].kind == SYM_ENUM ||
+            p->syms[vi].kind == SYM_CLASS ||
+            p->syms[vi].kind == SYM_TYPEDEF)
+            types[ntypes++] = &p->syms[vi];
         }
         if (nvars > 1)
         qsort(vars, nvars, sizeof(*vars), cmp_symbol_name_ptr);
         if (nfuncs > 1)
         qsort(funcs, nfuncs, sizeof(*funcs), cmp_symbol_name_ptr);
+        if (nmacros > 1)
+        qsort(macros, nmacros, sizeof(*macros), cmp_symbol_name_ptr);
+        if (ntypes > 1)
+        qsort(types, ntypes, sizeof(*types), cmp_symbol_name_ptr);
     }
 
     for (fi = 0; fi < p->file_count; fi++) {
@@ -4549,7 +8176,23 @@ ProjectProgress progress, void *ud)
         int sym_begin;
         int sym_end;
         int cur_sym = -1;
+        int var_scan;
+        int last_var = -1;
+        bool var_stmt_open = false;
         bool in_body = false;
+        bool in_global_init = false;
+        int global_depth = 0;
+        int global_owner = -1;
+        int aggregate_until = -1;
+        struct {
+            bool in_global_init;
+            int global_depth;
+            int global_owner;
+            bool var_stmt_open;
+            int last_var;
+            int var_scan;
+        } init_cond[64];
+        int init_cond_top = -1;
         char caller_q[256] = "";
 
         if (!file_read_all(p->files[fi].path, SI_MAX_FILE_SIZE, &src, &len,
@@ -4565,21 +8208,166 @@ ProjectProgress progress, void *ud)
         lex_source(src, (int)len, &lx);
         sym_begin = p->files[fi].sym_start;
         sym_end = sym_begin + p->files[fi].sym_count;
+        var_scan = sym_begin;
 
         for (ti = 0; ti < lx.count; ti++) {
             Tok *t = &lx.toks[ti];
             int ci;
             Symbol *caller;
             bool is_call;
+            bool in_function;
+
+            /*
+            * A conditional may wrap a whole declaration including its
+            * opening brace.  Both branches are scanned, so restore the
+            * initializer state at #else and keep the last branch at #endif;
+            * otherwise a duplicated '= {' leaves the depth stuck and a later
+            * table is attributed to the wrong variable.
+            */
+            if (t->kind == TK_PREPROC) {
+                if (tok_preproc_is(src, t, "if") ||
+                tok_preproc_is(src, t, "ifdef") ||
+                tok_preproc_is(src, t, "ifndef"))
+                {
+                    if (init_cond_top + 1 <
+                    (int)(sizeof(init_cond) / sizeof(init_cond[0])))
+                    {
+                        init_cond_top++;
+                        init_cond[init_cond_top].in_global_init =
+                        in_global_init;
+                        init_cond[init_cond_top].global_depth =
+                        global_depth;
+                        init_cond[init_cond_top].global_owner =
+                        global_owner;
+                        init_cond[init_cond_top].var_stmt_open =
+                        var_stmt_open;
+                        init_cond[init_cond_top].last_var = last_var;
+                        init_cond[init_cond_top].var_scan = var_scan;
+                    }
+                } else if (tok_preproc_is(src, t, "else") ||
+                tok_preproc_is(src, t, "elif"))
+                {
+                    if (init_cond_top >= 0) {
+                        in_global_init =
+                        init_cond[init_cond_top].in_global_init;
+                        global_depth = init_cond[init_cond_top].global_depth;
+                        global_owner = init_cond[init_cond_top].global_owner;
+                        var_stmt_open =
+                        init_cond[init_cond_top].var_stmt_open;
+                        last_var = init_cond[init_cond_top].last_var;
+                        /*
+                        * Both branches may redeclare the same table; rewind
+                        * the symbol cursor so the '=' in the second branch
+                        * still finds its owner.
+                        */
+                        var_scan = init_cond[init_cond_top].var_scan;
+                    }
+                } else if (tok_preproc_is(src, t, "endif")) {
+                    if (init_cond_top >= 0)
+                    init_cond_top--;
+                }
+                continue;
+            }
 
             while (sym_begin < sym_end &&
             (p->syms[sym_begin].kind != SYM_FUNCTION ||
             p->syms[sym_begin].end_line < t->line))
             sym_begin++;
-            if (sym_begin >= sym_end)
-            break;
-            if (p->syms[sym_begin].line > t->line)
-            continue;
+            in_function = sym_begin < sym_end &&
+            p->syms[sym_begin].line <= t->line;
+
+            /*
+            * Track the most recent file-scope variable of the current
+            * declaration statement.  A declaration may put '=' on a
+            * later line than the declarator:
+            *   static const handler_t table[]
+            *       = { handler };
+            * The old same-line lookup lost that owner.  A ';' or a
+            * closing brace ends the statement, so an unrecognized
+            * function body cannot borrow an earlier global variable.
+            */
+            while (var_scan < sym_end &&
+            (p->syms[var_scan].line < t->line ||
+            (p->syms[var_scan].line == t->line &&
+            p->syms[var_scan].col <= t->col))) {
+                if (p->syms[var_scan].kind == SYM_VARIABLE) {
+                    last_var = var_scan;
+                    var_stmt_open = true;
+                }
+                var_scan++;
+            }
+
+            if (!in_function) {
+                /*
+                * Outside function bodies only global initializers matter:
+                * an entry such as {"name", handler} registers a callback.
+                * Attribute the [ref] edge to the declared variable so
+                * CALL FLOW can show where the function is registered.
+                */
+                in_body = false;
+                cur_sym = -1;
+                if (locals_owner >= 0) {
+                    locals_owner = -1;
+                    local_names_clear(&locals);
+                }
+                if (t->kind == TK_PUNCT) {
+                    char c = src[t->start];
+                    if (c == '=') {
+                        if (!in_global_init) {
+                            in_global_init = true;
+                            global_depth = 0;
+                        }
+                        if (global_depth == 0)
+                            global_owner = var_stmt_open ? last_var : -1;
+                    } else if (in_global_init) {
+                        if (c == '{') {
+                            global_depth++;
+                        } else if (c == '}' && global_depth > 0) {
+                            global_depth--;
+                        } else if (c == ';' && global_depth == 0) {
+                            in_global_init = false;
+                            global_owner = -1;
+                            var_stmt_open = false;
+                        }
+                    } else if (c == ';' || c == '}') {
+                        var_stmt_open = false;
+                    }
+                }
+                if (!in_global_init || global_owner < 0 ||
+                t->kind != TK_IDENT)
+                continue;
+                if (ti + 1 < lx.count &&
+                tok_is_scope(src, &lx.toks[ti + 1]))
+                continue;
+                if (token_is_goto_target(src, &lx, ti) ||
+                token_is_label_or_designator(src, &lx, ti))
+                continue;
+                if (token_is_aggregate_tag(src, &lx, ti))
+                continue;
+                is_call = token_starts_call(src, &lx, ti);
+                if (!is_call && token_is_assignment_lhs(src, &lx, ti))
+                continue;
+                if (token_is_same_file_macro(macros, nmacros, src, t,
+                (int)fi))
+                continue;
+                if (!is_call && nvars > 0) {
+                    char *name = xstrndup(src + t->start, (size_t)t->len);
+                    bool same_file = global_variable_in_file(vars, nvars,
+                    name, (int)fi);
+                    free(name);
+                    if (same_file)
+                    continue;
+                }
+                ci = token_function_callee(p, funcs, nfuncs, src, lx.toks,
+                lx.count, ti, (int)fi, "");
+                if (ci >= 0)
+                callgraph_add(g, global_owner, ci, (int)fi, t->line,
+                t->col, !is_call);
+                continue;
+            }
+
+            in_global_init = false;
+            global_owner = -1;
             if (cur_sym != sym_begin) {
                 cur_sym = sym_begin;
                 in_body = false;
@@ -4588,76 +8376,99 @@ ProjectProgress progress, void *ud)
                 caller_q[0] = '\0';
             }
             if (t->kind == TK_PUNCT && src[t->start] == '{') {
+                if (!in_body && locals_owner != cur_sym) {
+                    locals_owner = cur_sym;
+                    local_scan_function(p, types, ntypes, src, lx.toks,
+                                        lx.count, ti, p->syms[cur_sym].name,
+                                        &locals);
+                }
                 in_body = true;
                 continue;
             }
             if (!in_body || t->kind != TK_IDENT)
             continue;
+            if (ti <= aggregate_until)
+            continue;
+            if (token_is_aggregate_keyword(src, t)) {
+                int aggregate_end = aggregate_definition_end(src, lx.toks,
+                                                             lx.count, ti);
+                if (aggregate_end > ti) {
+                    aggregate_until = aggregate_end;
+                    continue;
+                }
+            }
+            if (token_is_aggregate_tag(src, &lx, ti))
+            continue;
             if (ti + 1 < lx.count &&
             tok_is_scope(src, &lx.toks[ti + 1]))
             continue;
+            if (token_is_goto_target(src, &lx, ti) ||
+            token_is_label_or_designator(src, &lx, ti))
+            continue;
 
-            is_call = ti + 1 < lx.count &&
-            lx.toks[ti + 1].kind == TK_PUNCT &&
-            src[lx.toks[ti + 1].start] == '(';
-
+            is_call = token_starts_call(src, &lx, ti);
             {
-                bool member_access = false;
                 bool handled = false;
-                char site_q[256];
-                call_site_qualifier(src, lx.toks, ti, site_q,
-                sizeof(site_q));
-                if (ti > 0) {
-                    if (tok_is_punct(src, &lx.toks[ti - 1], '.')) {
-                        member_access = true;
-                    } else if (tok_is_punct(src, &lx.toks[ti - 1], '>') &&
-                    ti > 1 &&
-                    tok_is_punct(src, &lx.toks[ti - 2], '-'))
-                    {
-                        member_access = true;
+                if (!is_call && nvars > 0) {
+                    char *name = xstrndup(src + t->start,
+                    (size_t)t->len);
+                    int var = lookup_visible_variable(p, vars, nvars, name,
+                                                      (int)fi);
+                    free(name);
+                    if (var >= 0) {
+                        varuse_add(p, var, cur_sym, (int)fi,
+                        t->line, t->col);
+                        handled = true;
                     }
                 }
-                if (is_call) {
-                    if (call_reserved(src + t->start, t->len))
-                    continue;
-                    caller = &p->syms[cur_sym];
-                    if ((size_t)t->len == strlen(caller->name) &&
-                    memcmp(src + t->start, caller->name,
-                    (size_t)t->len) == 0)
-                    continue; /* self-recursion is not a useful edge */
-                    {
-                        char *name = xstrndup(src + t->start,
-                        (size_t)t->len);
-                        ci = callable_symbol(p, funcs, nfuncs, name, (int)fi,
-                        site_q, caller_q);
-                        free(name);
-                    }
-                    if (ci >= 0)
-                    callgraph_add(g, cur_sym, ci, (int)fi,
-                    t->line, t->col, false);
-                } else {
-                    if (nvars > 0) {
-                        char *name = xstrndup(src + t->start,
-                        (size_t)t->len);
-                        int var = lookup_global_variable(p, vars, nvars, name);
-                        free(name);
-                        if (var >= 0) {
-                            varuse_add(p, var, cur_sym, (int)fi,
-                            t->line, t->col);
-                            handled = true;
+                if (!handled) {
+                    /*
+                     * These suppressions apply to function values only.
+                     * An assignment to a visible variable is still a
+                     * variable use, and a local/macro name must not hide
+                     * the variable before it is recorded above.
+                     */
+                    if (!is_call && token_is_assignment_lhs(src, &lx, ti))
+                        continue;
+                    if (token_is_same_file_macro(macros, nmacros, src, t,
+                                                 (int)fi))
+                        continue;
+                    /*
+                    * A parameter or local declaration shadows a project
+                    * function of the same name.  The old graph emitted a
+                    * [ref] edge for bare names such as `err` merely because
+                    * some unrelated file defined err(), which polluted CALL
+                    * FLOW.  Declarations are collected per function body.
+                    */
+                    if (local_names_has(&locals, src + t->start, t->len))
+                        continue;
+                    ci = token_function_callee(p, funcs, nfuncs, src,
+                    lx.toks, lx.count, ti, (int)fi, caller_q);
+                    if (ci >= 0) {
+                        Symbol *callee = &p->syms[ci];
+                        /*
+                         * The identifier that introduces a definition is
+                         * not a use.  This matters for conditional aliases
+                         * whose shared body starts after the #endif:
+                         *   #if MULTI
+                         *   int cli_main(...) {
+                         *   #else
+                         *   int main(...) {
+                         *   #endif
+                         */
+                        if (callee->file_index == (int)fi &&
+                            callee->line == t->line &&
+                            callee->col == t->col)
+                            continue;
+                        if (is_call) {
+                            caller = &p->syms[cur_sym];
+                            if ((size_t)t->len == strlen(caller->name) &&
+                            memcmp(src + t->start, caller->name,
+                            (size_t)t->len) == 0)
+                            continue; /* self-recursion is not useful */
                         }
-                    }
-                    if (!handled && !member_access && nfuncs > 0 &&
-                    !call_reserved(src + t->start, t->len))
-                    {
-                        char *name = xstrndup(src + t->start,
-                        (size_t)t->len);
-                        ci = callable_symbol(p, funcs, nfuncs, name, (int)fi,
-                        site_q, caller_q);
-                        free(name);
-                        if (ci >= 0)
-                        callgraph_add(g, cur_sym, ci, (int)fi,
-                        t->line, t->col, true);
+                        callgraph_add(g, cur_sym, ci, (int)fi, t->line,
+                        t->col, !is_call);
                     }
                 }
             }
@@ -4667,13 +8478,19 @@ ProjectProgress progress, void *ud)
         if (progress &&
         !progress(ud, fi + 1, p->sym_count, p->files[fi].rel))
         {
+            local_names_free(&locals);
             free(vars);
             free(funcs);
+            free(macros);
+            free(types);
             return false;
         }
     }
+    local_names_free(&locals);
     free(vars);
     free(funcs);
+    free(macros);
+    free(types);
     return true;
 }
 

@@ -13,4 +13,11 @@ typedef struct UtilBox {
     int w;
 } UtilBox;
 
+static inline int util_header_helper(int x)
+{
+    return x + 4;
+}
+
+void visibility_target(void);
+
 #endif

@@ -42,11 +42,15 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
 - **Jump to definition / find references**: `F12` / `Shift+F12`, jumping to the real file and line.
 - **Call chains**: builds a graph from `name(...)` call expressions in function bodies, and
   marks positions where a function name appears as a value with `[ref]` (for example
-  `signal(SIGINT, handler)`, `&handler`, and `std::thread` arguments), so signal registration,
+  `signal(SIGINT, handler)`, `&handler`, bare or parenthesized call arguments such as
+  `take(handler)` / `take((handler))`, `std::thread` arguments, and file-scope
+  registration tables such as `{"name", handler}`; the declared table is the caller,
+  and identifiers inside array dimensions are not mistaken for it), so signal registration,
   callbacks, and function-pointer assignments also show up in CALL FLOW; supports multiple
   call levels, cycle detection, and choosing among same-named functions. Boxes show
   `Class::method` qualified names; same-named methods prefer the explicit qualifier at the
-  call site, then the caller's class.
+  call site, then the caller's class; free functions prefer the same file, then the
+  definition with the longest common directory prefix.
 - **Global variable usage table**: shows which functions use a global variable and where.
 - **Symbol source preview**: the CODE panel shows the original source at the definition with
   line numbers and syntax highlighting.
@@ -345,22 +349,41 @@ settings; after that, all Option combinations are sent directly as Alt combinati
 
 ### Project index
 
-When starting or opening a project, `si-c` recursively scans `.c/.h/.cc/.cpp/.cxx/.hpp/.hh/.hxx/.inl`
-and other files, skipping directories such as `.git`, `node_modules`, `build`, `out`,
-`target`, and `dist`. The indexer uses a lightweight lexer with no third-party
-dependencies, skips comments and strings, and recognizes:
+When starting or opening a project, `si-c` recursively scans `.c/.h/.cc/.cpp/.cxx/.hpp/.hh/.hxx/.inl/.inc`
+and other files, skipping directories such as `.git` and `node_modules`. `build`, `out`,
+`target`, and `dist` are skipped only near the project root; a deep directory with one of
+those names is still scanned when it contains real code, such as a Linux `drivers/target`
+tree. Files included through a local `.inc` fragment are indexed like other sources. The
+indexer uses a lightweight lexer with no third-party dependencies, skips comments and
+strings, and recognizes:
 
 - function definitions / function prototypes
 - `struct` / `union` / `enum` / `class` / `namespace`
-- `typedef` (including function-pointer typedefs)
+- `typedef` (including function-pointer and function-type typedefs)
 - `#define` macros
-- file-scope global variables
+- file-scope global variables, including function-pointer variables and arrays
 - enum constants
 - struct/class members
 
-Index results are sorted by file and line number. The parser is heuristic: it does not
-expand macros or build a complete AST; this is the trade-off between fast browsing and
-full semantic analysis.
+Index results are sorted by file and line number. A return type written as a macro
+invocation, such as `U14API(short) U14TypeOf1401(...)`, is kept as part of the signature.
+Declaration specifiers before such a macro are accepted too, including mixed-case names
+(`static ElfW(Addr) obj_symbol_final_value(...)`). A parenthesized declarator name, as in
+`gboolean (g_once_init_enter) (volatile void *location)`, is indexed under the inner name.
+A trailing annotation macro after the parameter list (`extern int inet_addr(...) __THROW;`,
+`gchar *g_strdup(...) G_GNUC_MALLOC;`, `bool_t f(...) internal_function;`) does not hide
+the prototype, including lowercase and combined annotations. A leading sparse annotation
+(`static void __acquires(lock) f(...)`) is kept as part of the signature and does not hide
+the definition. A type macro followed by a
+member declarator without a return type (`DemoElfW(Word) field;`) is not a prototype, and
+K&R parameter declarations (`int a;`, `TYPE *a, *b;`, `unsigned char hash[];`,
+`void (*cb) __P((void *));` before the body) stay with the definition and are not
+indexed as file-scope variables. A macro-generated declaration without its own
+semicolon (`ASN1_SEQUENCE(T) = { ... } ASN1_SEQUENCE_END(T)`) is not indexed as a
+variable; the following real declaration keeps its own name and initializer references.
+The parser is heuristic:
+it does not expand macros or build a complete AST; this is the trade-off between fast
+browsing and full semantic analysis.
 
 ### Project cache and restoration
 
@@ -576,9 +599,9 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 552 checks, 0 failures
+test_core: 1115 checks, 0 failures
 test_keys:  35 checks, 0 failures
-ui_smoke:  519 checks, 0 failures
+ui_smoke:  525 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this
@@ -597,7 +620,9 @@ for development and testing and is not a primary target platform.
   completion only merges base members that can be read directly from
   `class X : public Base`.
 - Reference search does not enter `#define` macro bodies; all branches of `#if`/`#else`
-  are scanned.
+  are scanned. Likewise, calls written inside a `#define` body are not attributed to the
+  enclosing function, and function names assembled by token pasting (for example the
+  `xatou` family in `xatonum_template.c`) are not expanded into symbols.
 - "Find references", call relations, and project-wide text search read **files on disk**
   and do not include unsaved changes.
 - The file outline is not re-parsed after every keystroke; it updates after saving,
@@ -606,11 +631,87 @@ for development and testing and is not a primary target platform.
   multiple open buffers, panel focus, split sizes, or search history.
 - The caller tree is limited to 8 levels and 200 nodes; there is no overload/virtual-function
   resolution and no complete inheritance graph (completion merges only direct base members).
-- CALL FLOW `[ref]` recognizes only direct function-value references inside function
-  bodies; indirect relations such as assigning `handler` to `auto h = handler;` and
-  registering `h` later are not followed.
+- CALL FLOW `[ref]` recognizes direct function-value references inside function
+  bodies and file-scope initializers, including callback tables, function-pointer
+  variables, and alternate `#if` / `#else` declarations that share one closing
+  brace; a call split by `#if` / `#else` / `#endif` before its argument list is still
+  treated as a call. A `goto` target, a label, and a GNU initializer designator
+  (`field:`) are not function references, and a `goto` target does not shadow a
+  call to a function with the same name in that body. A file-scope variable only
+  shadows a same-named function value inside its own translation unit; a
+  variable in an unrelated file is not consulted. Without an `#else`,
+  `#ifdef __cplusplus` (or `#ifndef __cplusplus` in C++) is treated as an
+  inactive language guard, so an `extern "C" {` inside it does not push
+  following file-scope tables to depth 1. Indirect relations such as
+  assigning `handler` to `auto h = handler;` and registering `h` later are not
+  followed.
+- A same-file function-like macro defined at or before a use suppresses a call or
+  `[ref]` edge for that name; macros from other files are not applied because include
+  order is unknown. `obj.member` and `obj->member` never select a free function, and a
+  name on the left of `=` is not a function reference. A `struct`/`union`/`enum`/`class`
+  tag is a type, not a function value, and member declarations inside a local aggregate
+  definition are not treated as function-local variables that shadow calls. A local
+  aggregate initializer such as `struct slot table[] = { {"H", handler} };` is scanned
+  as one declaration, and a compound literal passed as an argument
+  (`take(&(struct slot){ "H", handler })`) is part of its enclosing expression.
+  A function value inside either brace group is not mistaken for a local variable
+  and does not hide later direct calls.
+- Declarations in `if` / `while` / `switch` conditions (for example
+  `if (const char *value = get())`) introduce locals just like declarations in a
+  statement, so later uses of `value` do not resolve to a same-named function.
+- A `Qualifier::name` use only resolves an exact qualified function, a related
+  qualified function, or an inline function declared in `Qualifier.h`-style header;
+  when none matches it does not fall back to an unrelated same-named free function in
+  another translation unit (`ios::in` is not a call to `in()`).
+- A variable use inside a function binds only to a declaration in the same file or in
+  a header/`.inc` fragment. A same-named variable in another `.c`/`.cpp` does not
+  suppress or capture the use.
+- A declaration that uses a function-type typedef (`typedef int fn_t(void); fn_t
+  handler;`) is indexed as a function prototype, not a global variable. Function
+  pointer typedefs (`typedef int (*fp_t)(void); fp_t fp;`), including calling
+  convention forms such as `typedef int (WINAPI *fp_t)(void);`, remain variables.
+  This keeps a header declaration from shadowing the real definition in CALL FLOW
+  and preserves the `[ref]` edge at callback registration sites.
+- A conditional branch that closes a brace opened before `#if` is honored when the
+  alternative branch leaves it open (common in vendor drivers such as
+  `8192cd_hw.c`). A branch that would close all the way back to file scope is not
+  honored: that would end the enclosing function while the alternative branch
+  usually continues its `if`/`else` chain (boa's `fmget.c`). Otherwise every later
+  file-scope function would be parsed one level too deep and disappear from the
+  outline and CALL FLOW.
+- A `static` free function defined in another `.c`/`.cpp` is treated as unreachable
+  (C/C++ internal linkage). `static inline` functions in headers and `.inc` fragments
+  still resolve, and a same-file or header/`.inc` definition is always preferred.
+  Likewise, a prototype that appears only in another `.c`/`.cpp` is not used as a call
+  target; headers and `.inc` fragments can still declare it.
+- Type and annotation macros are not function names: `STACK_OF(X) *foo()`,
+  `DECLARE_STACK_OF(X)`, and all-uppercase macro invocations at the start of a
+  declaration are skipped, while mixed-case functions followed by an attribute macro
+  (for example `ARGINDEX_NONNULL(1)`) keep their prototype. `__attribute`,
+  `__attribute__`, `__declspec`, and `alignas` are never indexed as functions.
+  Declarations inside `extern "C" { ... }` blocks are indexed normally.
+- Old-style K&R definitions are indexed even when the parameter types are declared
+  after the parameter list, including implicit-int definitions such as
+  `main()` or `__attribute ((always_inline))` followed by `name(...) { ... }`,
+  array parameters (`unsigned char hash[];`), function-pointer parameters
+  (`void (*done) __P((void *));`), and multiple declarators (`char *a, *b;`).
+  The declarations are treated as parameters, not file-scope variables, so uses
+  inside the body do not create global variable-use entries.
+  Preprocessor lines inside a parameter list (`#ifdef` / `#else` around an optional
+  parameter) do not break the definition. A prototype followed by an unrelated `{`
+  (a `class`, `struct`, or `extern "C"` block) stays a prototype. When mutually
+  exclusive branches wrap only the opening brace, or place alternative headers
+  before one body after `#endif`, the first branch definition gets the shared body
+  and the later alias keeps its symbol but no duplicate call edges.
 - Preprocessor conditionals are not expanded; the indexer scans as many `#if` / `#else`
   branches as possible and may list symbols from branches that are not actually compiled.
+  A definite `#if 0` branch is skipped instead, so its braces cannot leak into the code
+  after `#endif`. When alternate branches each open a table initializer and share the
+  closing `}`, the variable and its callback references are indexed once from the last
+  branch.
+- C++ keywords are filtered only in C++ sources, so a C file may define and call
+  functions named `new`, `delete`, or `class`. `asm` / `__asm__` / `__volatile__`
+  and similar compiler keywords are filtered in both languages.
 - Inactive-code graying is heuristic: function-like macros are not expanded,
   backslash-continued `#if` conditions are not joined, and macros from system
   headers are unknown. Build macros are captured only from real in-editor builds;

@@ -467,7 +467,7 @@ bool has_source_ext(const char *path)
 {
     static const char *const exts[] = {
         "c", "h", "cc", "cpp", "cxx", "c++", "hh", "hpp", "hxx",
-        "h++", "inl", "ipp", "tpp", "m", "mm"
+        "h++", "inl", "inc", "ipp", "tpp", "m", "mm"
     };
     const char *ext = ext_of(path);
     size_t i;

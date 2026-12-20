@@ -1,0 +1,3 @@
+docs/build_doc.py whitespace=trailing-space,space-before-tab,cr-at-eol
+src/term.c whitespace=trailing-space,space-before-tab,cr-at-eol
+tests/ui_smoke.c whitespace=trailing-space,space-before-tab,cr-at-eol
