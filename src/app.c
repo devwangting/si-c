@@ -474,25 +474,29 @@ static void app_strlist_copy(StrList *dst, const StrList *src)
 static void app_build_macros_clear(App *a)
 {
     strlist_free(&a->build_defines);
+    strlist_free(&a->build_weak_defines);
     strlist_free(&a->build_undefs);
     strlist_free(&a->build_unknowns);
     strlist_init(&a->build_defines);
+    strlist_init(&a->build_weak_defines);
     strlist_init(&a->build_undefs);
     strlist_init(&a->build_unknowns);
     a->build_config_changed = false;
-    syntax_set_build_macros(NULL, NULL, NULL);
+    syntax_set_build_macros(NULL, NULL, NULL, NULL);
 }
 
 static void app_build_macros_set(App *a, const StrList *defines,
+                                 const StrList *weak_defines,
                                  const StrList *undefs,
                                  const StrList *unknowns)
 {
     app_build_macros_clear(a);
     app_strlist_copy(&a->build_defines, defines);
+    app_strlist_copy(&a->build_weak_defines, weak_defines);
     app_strlist_copy(&a->build_undefs, undefs);
     app_strlist_copy(&a->build_unknowns, unknowns);
-    syntax_set_build_macros(&a->build_defines, &a->build_undefs,
-                            &a->build_unknowns);
+    syntax_set_build_macros(&a->build_defines, &a->build_weak_defines,
+                            &a->build_undefs, &a->build_unknowns);
 }
 
 static long long app_build_config_stamp(const App *a)
@@ -542,34 +546,53 @@ static long long app_build_config_stamp(const App *a)
     return stamp;
 }
 
-static void app_build_load_compile_commands(App *a)
+/*
+ * Load build macros from the most authoritative source available:
+ * compile_commands.json first, otherwise the project Makefile.  The Makefile
+ * parser is deliberately heuristic and never runs make or a shell.
+ */
+static void app_build_load_macros(App *a)
 {
     char *path;
     char *text = NULL;
     size_t len = 0;
     StrList defines;
+    StrList weak_defines;
     StrList undefs;
     StrList unknowns;
+    bool loaded = false;
 
     if (!a->project.root || !*a->project.root)
         return;
-    path = path_join(a->project.root, "compile_commands.json");
-    if (!path_is_file(path) ||
-        !file_read_all(path, SI_MAX_FILE_SIZE, &text, &len, NULL)) {
-        free(path);
-        return;
-    }
-    free(path);
     strlist_init(&defines);
+    strlist_init(&weak_defines);
     strlist_init(&undefs);
     strlist_init(&unknowns);
-    compile_parse_macros(text, &defines, &undefs, &unknowns);
-    if (defines.count || undefs.count || unknowns.count)
-        app_build_macros_set(a, &defines, &undefs, &unknowns);
+    path = path_join(a->project.root, "compile_commands.json");
+    if (path_is_file(path) &&
+        file_read_all(path, SI_MAX_FILE_SIZE, &text, &len, NULL)) {
+        compile_parse_macros(text, &defines, &undefs, &unknowns);
+        loaded = defines.count || undefs.count || unknowns.count;
+    }
+    free(path);
+    free(text);
+    if (!loaded) {
+        char *makefile = compile_find_makefile(a->project.root);
+
+        if (makefile) {
+            compile_parse_makefile(a->project.root, makefile, &defines,
+                                   &weak_defines, &undefs, &unknowns, NULL);
+            free(makefile);
+        }
+    }
+    if (defines.count || weak_defines.count || undefs.count ||
+        unknowns.count)
+        app_build_macros_set(a, &defines, &weak_defines, &undefs,
+                             &unknowns);
     strlist_free(&defines);
+    strlist_free(&weak_defines);
     strlist_free(&undefs);
     strlist_free(&unknowns);
-    free(text);
 }
 
 static bool app_check_build_config(App *a)
@@ -587,7 +610,7 @@ static bool app_check_build_config(App *a)
         return false;
     a->build_config_stamp = stamp;
     app_build_macros_clear(a);
-    app_build_load_compile_commands(a);
+    app_build_load_macros(a);
     a->build_config_changed = true;
     app_set_status(a,
                    "Build configuration changed; press F5 to rebuild the index");
@@ -5172,7 +5195,7 @@ static void app_reload_project(App *a)
     : -1;
     app_rebuild_globals(a);
     a->build_config_stamp = app_build_config_stamp(a);
-    app_build_load_compile_commands(a);
+    app_build_load_macros(a);
     a->build_config_changed = false;
     if (a->file_sel >= (int)a->project.file_count)
     a->file_sel = (int)a->project.file_count - 1;
@@ -5936,7 +5959,7 @@ static bool app_change_project(App *a, const char *root, bool create)
     app_rebuild_globals(a);
     app_build_macros_clear(a);
     a->build_config_stamp = app_build_config_stamp(a);
-    app_build_load_compile_commands(a);
+    app_build_load_macros(a);
     a->file_sel = 0;
     a->file_scroll = 0;
     a->sym_sel = 0;
@@ -7125,18 +7148,22 @@ bool *cancelled, bool *ok)
 static void app_compile_capture_macros(App *a)
 {
     StrList defines;
+    StrList weak_defines;
     StrList undefs;
     StrList unknowns;
 
     if (!a->compile_log.data || a->compile_log.len == 0)
         return;
     strlist_init(&defines);
+    strlist_init(&weak_defines);
     strlist_init(&undefs);
     strlist_init(&unknowns);
     compile_parse_macros(a->compile_log.data, &defines, &undefs, &unknowns);
     if (defines.count || undefs.count || unknowns.count)
-        app_build_macros_set(a, &defines, &undefs, &unknowns);
+        app_build_macros_set(a, &defines, &weak_defines, &undefs,
+                             &unknowns);
     strlist_free(&defines);
+    strlist_free(&weak_defines);
     strlist_free(&undefs);
     strlist_free(&unknowns);
     a->build_config_stamp = app_build_config_stamp(a);
@@ -9489,6 +9516,7 @@ int initial_cursor)
     memset(&project, 0, sizeof(project));
     strlist_init(&a.recent_projects);
     strlist_init(&a.build_defines);
+    strlist_init(&a.build_weak_defines);
     strlist_init(&a.build_undefs);
     strlist_init(&a.build_unknowns);
     state_positions_init(&a.positions);
@@ -9534,7 +9562,7 @@ int initial_cursor)
         project_cache_save(&a.project, NULL);
         app_rebuild_globals(&a);
         a.build_config_stamp = app_build_config_stamp(&a);
-        app_build_load_compile_commands(&a);
+        app_build_load_macros(&a);
         app_layout(&a);
         app_file_filter_reset(&a);
 

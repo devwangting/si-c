@@ -182,6 +182,7 @@ static const PredefMacro predefs[] = {
 
 static StrList g_project_macros;
 static StrList g_build_defines;
+static StrList g_build_weak_defines;
 static StrList g_build_undefs;
 static StrList g_build_unknowns;
 static uint64_t g_macro_rev = 1;
@@ -234,13 +235,17 @@ void syntax_set_project_macros(const StrList *macros)
         g_macro_rev = 1;
 }
 
-void syntax_set_build_macros(const StrList *defines, const StrList *undefs,
+void syntax_set_build_macros(const StrList *defines,
+                             const StrList *weak_defines,
+                             const StrList *undefs,
                              const StrList *unknowns)
 {
     strlist_free(&g_build_defines);
+    strlist_free(&g_build_weak_defines);
     strlist_free(&g_build_undefs);
     strlist_free(&g_build_unknowns);
     copy_strlist(&g_build_defines, defines);
+    copy_strlist(&g_build_weak_defines, weak_defines);
     copy_strlist(&g_build_undefs, undefs);
     copy_strlist(&g_build_unknowns, unknowns);
     g_macro_rev++;
@@ -391,6 +396,8 @@ static unsigned char pp_macro_state(const LocalMacroList *local,
         return MACRO_UNDEFINED;
     if (list_macro_lookup(&g_build_defines, name, len, NULL))
         return MACRO_DEFINED;
+    if (list_macro_lookup(&g_build_weak_defines, name, len, NULL))
+        return MACRO_DEFINED;
     if (predef_lookup(name, len, NULL))
         return MACRO_DEFINED;
     if (strlist_contains_n(&g_project_macros, name, len))
@@ -421,6 +428,8 @@ static bool pp_value_known(const LocalMacroList *local, const char *name,
         if (list_macro_lookup(&g_build_defines, name, len, &value_text))
             return !value_text || parse_number(value_text, &value);
     }
+    if (list_macro_lookup(&g_build_weak_defines, name, len, NULL))
+        return false;
     return predef_lookup(name, len, NULL);
 }
 
@@ -798,10 +807,168 @@ static void cond_update_taken(CondFrame *f)
         f->taken = 2;
 }
 
+/*
+ * Return the first real code character on a line, skipping whitespace and
+ * comments.  *state carries an open block comment across lines.  Returns NULL
+ * for blank lines and comment-only lines.
+ */
+static const char *line_code_start(const char *s, size_t len,
+                                   unsigned char *state)
+{
+    size_t i = 0;
+
+    while (i < len) {
+        if (*state) {
+            if (s[i] == '*' && i + 1 < len && s[i + 1] == '/') {
+                *state = 0;
+                i += 2;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (isspace((unsigned char)s[i])) {
+            i++;
+            continue;
+        }
+        if (s[i] == '/' && i + 1 < len && s[i + 1] == '/')
+            return NULL;
+        if (s[i] == '/' && i + 1 < len && s[i + 1] == '*') {
+            *state = 1;
+            i += 2;
+            continue;
+        }
+        return s + i;
+    }
+    return NULL;
+}
+
+static bool directive_at(const char *p, const char *end, const char **word,
+                         size_t *word_len, const char **rest)
+{
+    p = skip_space_ptr(p, end);
+    if (p >= end || *p != '#')
+        return false;
+    p++;
+    p = skip_space_ptr(p, end);
+    *word = p;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_'))
+        p++;
+    *word_len = (size_t)(p - *word);
+    *rest = p;
+    return *word_len > 0;
+}
+
+/*
+ * Recognize the usual include guard at the top of a header:
+ *   #ifndef NAME           /  #if !defined(NAME)
+ *   #define NAME
+ * The guard must be the first directive and the define must come next.
+ */
+static bool include_guard_find(Buffer *b, char *name, size_t name_size,
+                               int *guard_line, size_t *name_len)
+{
+    size_t n = buf_line_count(b);
+    size_t line;
+    unsigned char state = 0;
+    char guard[128];
+    size_t guard_len = 0;
+    int stage = 0;
+    int found_line = -1;
+
+    for (line = 0; line < n; line++) {
+        size_t start = buf_line_start(b, (int)line);
+        size_t end = buf_line_content_end(b, (int)line);
+        const char *code = line_code_start(b->data + start, end - start,
+                                           &state);
+        const char *word = NULL;
+        const char *rest = NULL;
+        const char *limit = b->data + end;
+        size_t word_len = 0;
+
+        if (!code)
+            continue;
+        if (!directive_at(code, limit, &word, &word_len, &rest))
+            return false;
+        if (stage == 0) {
+            const char *p = skip_space_ptr(rest, limit);
+
+            if (word_len == 6 && memcmp(word, "pragma", 6) == 0)
+                continue;
+            if (word_len == 6 && memcmp(word, "ifndef", 6) == 0) {
+                if (!pp_read_ident(&p, limit, &code, &guard_len) ||
+                    guard_len >= sizeof(guard))
+                    return false;
+                memcpy(guard, code, guard_len);
+                guard[guard_len] = '\0';
+                found_line = (int)line;
+                stage = 1;
+                continue;
+            }
+            if (word_len == 2 && memcmp(word, "if", 2) == 0) {
+                const char *neg = NULL;
+                size_t neg_len = 0;
+
+                if (p >= limit || *p != '!')
+                    return false;
+                p = skip_space_ptr(p + 1, limit);
+                if (!pp_read_ident(&p, limit, &neg, &neg_len) ||
+                    neg_len != 7 || memcmp(neg, "defined", 7) != 0)
+                    return false;
+                p = skip_space_ptr(p, limit);
+                if (p < limit && *p == '(') {
+                    p++;
+                    p = skip_space_ptr(p, limit);
+                }
+                if (!pp_read_ident(&p, limit, &code, &guard_len) ||
+                    guard_len >= sizeof(guard))
+                    return false;
+                memcpy(guard, code, guard_len);
+                guard[guard_len] = '\0';
+                p = skip_space_ptr(p, limit);
+                if (p < limit && *p == ')')
+                    p++;
+                p = skip_space_ptr(p, limit);
+                if (p < limit && !(*p == '/' && p + 1 < limit &&
+                                   (p[1] == '/' || p[1] == '*')))
+                    return false;
+                found_line = (int)line;
+                stage = 1;
+                continue;
+            }
+            return false;
+        }
+        if (stage == 1) {
+            if (word_len != 6 || memcmp(word, "define", 6) != 0)
+                return false;
+            {
+                const char *p = skip_space_ptr(rest, limit);
+                const char *defined = NULL;
+                size_t defined_len = 0;
+
+                if (!pp_read_ident(&p, limit, &defined, &defined_len))
+                    return false;
+                if (defined_len != guard_len ||
+                    memcmp(defined, guard, guard_len) != 0)
+                    return false;
+            }
+            if (guard_len + 1 > name_size)
+                return false;
+            memcpy(name, guard, guard_len);
+            name[guard_len] = '\0';
+            *name_len = guard_len;
+            *guard_line = found_line;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void handle_conditional_line(Buffer *b, int line,
                                     unsigned char parent, CondFrame *conds,
                                     int *ncond, int *ignored,
-                                    LocalMacroList *macros)
+                                    LocalMacroList *macros,
+                                    bool force_active)
 {
     const char *word = NULL;
     const char *rest = NULL;
@@ -817,7 +984,9 @@ static void handle_conditional_line(Buffer *b, int line,
         (word_len == 6 && memcmp(word, "ifndef", 6) == 0)) {
         unsigned char value = COND_INACTIVE;
 
-        if (parent != COND_INACTIVE) {
+        if (force_active) {
+            value = COND_ACTIVE;
+        } else if (parent != COND_INACTIVE) {
             const char *p = skip_space_ptr(rest, end);
             if (word_len == 2) {
                 value = pp_eval_cond(p, (size_t)(end - p), macros);
@@ -1021,6 +1190,8 @@ static unsigned char macro_state_at(Buffer *b, SyntaxCache *syn, int line,
         return MACRO_UNDEFINED;
     if (list_macro_lookup(&g_build_defines, name, len, NULL))
         return MACRO_DEFINED;
+    if (list_macro_lookup(&g_build_weak_defines, name, len, NULL))
+        return MACRO_DEFINED;
     if (predef_lookup(name, len, NULL))
         return MACRO_DEFINED;
     if (strlist_contains_n(&g_project_macros, name, len))
@@ -1097,6 +1268,9 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
     int ncond = 0;
     int ignored = 0;
     LocalMacroList macros;
+    char guard[128];
+    size_t guard_len = 0;
+    int guard_line = -1;
 
     if (syn->rev == b->rev && syn->count == n &&
         syn->macro_rev == g_macro_rev)
@@ -1108,6 +1282,7 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
     }
     syn->count = n;
     memset(&macros, 0, sizeof(macros));
+    include_guard_find(b, guard, sizeof(guard), &guard_line, &guard_len);
 
     for (line = 0; line < n; line++) {
         size_t start = buf_line_start(b, (int)line);
@@ -1146,7 +1321,8 @@ void syntax_ensure(SyntaxCache *syn, Buffer *b)
         }
         if (line_state == 0)
             handle_conditional_line(b, (int)line, cond_state, conds, &ncond,
-                                    &ignored, &macros);
+                                    &ignored, &macros,
+                                    (int)line == guard_line);
     }
     syn->macro_rev = g_macro_rev;
     syn->rev = b->rev;

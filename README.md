@@ -490,13 +490,26 @@ and `Press Ctrl+R, or use Project > Build Relations`; it does not rebuild silent
   macros from the project index, and common compiler built-ins; a name that is not
   known anywhere is treated as *unknown* (it may come from a system header or a build
   flag), so neither branch is grayed.
+- The first `#ifndef NAME` / `#if !defined(NAME)` followed by `#define NAME` is treated
+  as the file's include guard and is always evaluated as active, even when `NAME` is
+  defined by the project index. A leading `#pragma once` is skipped.
 - In-editor builds capture macros from the real compiler commands. Makefile projects
   use GNU make `--trace` when available (make 4.0+); no dry-run probing or guessed
   flags are used. Captured macros are session-local. External builds and flags that
   only exist in a shell environment are not guessed.
-- `compile_commands.json` in the project root is also read when present. Changes to
-  `Makefile` / `*.mk` / `.config` / `compile_commands.json` are detected while the
-  editor is open, clear the captured build macros, and show a reminder to press `F5`.
+- `compile_commands.json` is the most authoritative source; otherwise the root
+  `Makefile` / `makefile` / `GNUmakefile` is evaluated heuristically without running
+  `make` or a shell. `-D` / `-U` flags are collected from `CPPFLAGS`, `CFLAGS`,
+  `CXXFLAGS`, `CCFLAGS`, and `DEFINES` (including `*_CFLAGS` / `*_CPPFLAGS` names),
+  with `=`, `:=`, `?=`, `+=`, simple `$(VAR)` expansion, `include` / `-include`
+  (`*.mk`), and `ifeq` / `ifneq` / `ifdef` / `ifndef` branches. A `?=` default is
+  reported as *defined but value unknown*, because `make VAR=...` can override it
+  (even to an empty value), so `ifdef` / `ifndef` on it also stays undecided; a
+  macro assigned only inside a branch that cannot be decided is reported as unknown
+  (neither branch is grayed). `-U` is honored.
+- Changes to `Makefile` / `*.mk` / `.config` / `compile_commands.json` are detected
+  while the editor is open, clear the captured build macros, reload them, and show a
+  reminder to press `F5`.
 - **Global variables and enum constants are red; function locals/parameters are light blue**.
 - Locals are approximated with function-level scope; locals take precedence when names
   collide.
@@ -618,7 +631,7 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 1144 checks, 0 failures
+test_core: 1168 checks, 0 failures
 test_keys:  35 checks, 0 failures
 ui_smoke:  535 checks, 0 failures
 ```

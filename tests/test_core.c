@@ -479,11 +479,13 @@ static void test_syntax_build_macros(void)
         "#endif\n";
     Buffer *b = buf_create("build_macros.c", text, strlen(text));
     StrList defs;
+    StrList weak;
     StrList undefs;
     StrList unknown;
     StrList project;
 
     strlist_init(&defs);
+    strlist_init(&weak);
     strlist_init(&undefs);
     strlist_init(&unknown);
     strlist_init(&project);
@@ -492,7 +494,7 @@ static void test_syntax_build_macros(void)
     strlist_push(&undefs, "OLD");
     strlist_push(&unknown, "CONFLICT");
     strlist_push(&project, "PROJECT_ONLY");
-    syntax_set_build_macros(&defs, &undefs, &unknown);
+    syntax_set_build_macros(&defs, &weak, &undefs, &unknown);
     syntax_set_project_macros(&project);
 
     check(!syntax_line_all_kind(b, 1, HL_INACTIVE),
@@ -514,7 +516,7 @@ static void test_syntax_build_macros(void)
     check(syntax_word_kind(b, 18, "USB", HL_INACTIVE),
           "locally undefined build macro name is gray");
 
-    syntax_set_build_macros(NULL, NULL, NULL);
+    syntax_set_build_macros(NULL, NULL, NULL, NULL);
     syntax_set_project_macros(NULL);
     check(!syntax_line_all_kind(b, 1, HL_INACTIVE),
           "clearing build macros leaves USB undecided");
@@ -526,11 +528,220 @@ static void test_syntax_build_macros(void)
           "clearing build macros leaves CONFLICT undecided");
 
     strlist_free(&defs);
+    strlist_free(&weak);
     strlist_free(&undefs);
     strlist_free(&unknown);
     strlist_free(&project);
     buf_free(b);
 }
+
+static void test_syntax_weak_macros(void)
+{
+    const char *text =
+        "#ifdef WEAK_ON\n"
+        "int weak_yes;\n"
+        "#else\n"
+        "int weak_no;\n"
+        "#endif\n"
+        "#if WEAK_ON\n"
+        "int weak_value;\n"
+        "#else\n"
+        "int weak_else;\n"
+        "#endif\n";
+    Buffer *b = buf_create("weak.c", text, strlen(text));
+    StrList defs;
+    StrList weak;
+    StrList undefs;
+    StrList unknown;
+
+    strlist_init(&defs);
+    strlist_init(&weak);
+    strlist_init(&undefs);
+    strlist_init(&unknown);
+    strlist_push(&weak, "WEAK_ON");
+    syntax_set_build_macros(&defs, &weak, &undefs, &unknown);
+
+    check(!syntax_line_all_kind(b, 1, HL_INACTIVE),
+          "weak define activates an ifdef branch");
+    check(syntax_line_all_kind(b, 3, HL_INACTIVE),
+          "weak define grays the ifdef else branch");
+    check(!syntax_line_all_kind(b, 6, HL_INACTIVE),
+          "weak value leaves #if undecided");
+    check(!syntax_line_all_kind(b, 8, HL_INACTIVE),
+          "weak value leaves #if else undecided");
+
+    syntax_set_build_macros(NULL, NULL, NULL, NULL);
+    strlist_free(&defs);
+    strlist_free(&weak);
+    strlist_free(&undefs);
+    strlist_free(&unknown);
+    buf_free(b);
+}
+
+static void test_syntax_include_guard(void)
+{
+    const char *text =
+        "/* header */\n"
+        "#ifndef GUARD_H\n"
+        "#define GUARD_H\n"
+        "int guarded;\n"
+        "#endif\n"
+        "#ifndef GUARD_OTHER\n"
+        "int other_guard;\n"
+        "#endif\n";
+    const char *bang =
+        "#if !defined(GUARD_BANG)\n"
+        "#define GUARD_BANG\n"
+        "int bang_guarded;\n"
+        "#endif\n";
+    const char *pragma =
+        "#pragma once\n"
+        "#ifndef GUARD_PRAGMA\n"
+        "#define GUARD_PRAGMA\n"
+        "int pragma_guarded;\n"
+        "#endif\n";
+    Buffer *b = buf_create("guard.h", text, strlen(text));
+    Buffer *b2 = buf_create("bang.h", bang, strlen(bang));
+    Buffer *b3 = buf_create("pragma.h", pragma, strlen(pragma));
+    StrList project;
+
+    strlist_init(&project);
+    strlist_push(&project, "GUARD_H");
+    strlist_push(&project, "GUARD_OTHER");
+    strlist_push(&project, "GUARD_BANG");
+    strlist_push(&project, "GUARD_PRAGMA");
+    syntax_set_project_macros(&project);
+
+    check(!syntax_line_all_kind(b, 3, HL_INACTIVE),
+          "project macro does not disable the file include guard");
+    check(syntax_line_all_kind(b, 6, HL_INACTIVE),
+          "a non-guard ifndef still follows project macros");
+    check(!syntax_line_all_kind(b2, 2, HL_INACTIVE),
+          "!defined include guard stays visible");
+    check(!syntax_line_all_kind(b3, 3, HL_INACTIVE),
+          "#pragma once before the guard is skipped");
+
+    syntax_set_project_macros(NULL);
+    strlist_free(&project);
+    buf_free(b);
+    buf_free(b2);
+    buf_free(b3);
+}
+
+static bool mk_list_contains(const StrList *l, const char *item)
+{
+    size_t i;
+
+    for (i = 0; i < l->count; i++) {
+        if (strcmp(l->items[i], item) == 0)
+            return true;
+    }
+    return false;
+}
+
+#ifndef _WIN32
+static void test_makefile_macros(void)
+{
+    char tmpl[] = "/tmp/si-mk-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    char *makefile = dir ? path_join(dir, "Makefile") : NULL;
+    char *extra = dir ? path_join(dir, "extra.mk") : NULL;
+    const char *mk_text =
+        "SI_TEST_ESIM ?= 0\n"
+        "SI_TEST_MODE := realtek\n"
+        "SI_TEST_CFLAGS += -DFIXED=2\n"
+        "SI_TEST_CPPFLAGS += -DFEATURE_ESIM=$(SI_TEST_ESIM) -UOLD\n"
+        "SI_TEST_CFLAGS += -DFROM_SHELL=$(shell echo 1)\n"
+        "SI_TEST_CFLAGS += -DCONFLICT=1\n"
+        "SI_TEST_CXXFLAGS += -DCONFLICT=2\n"
+        "ifeq ($(SI_TEST_MODE),realtek)\n"
+        "SI_TEST_CFLAGS += -DRTK=1\n"
+        "endif\n"
+        "ifeq ($(shell echo yes),yes)\n"
+        "SI_TEST_CFLAGS += -DMAYBE_ON\n"
+        "endif\n"
+        "ifeq ($(SI_TEST_EMPTY),)\n"
+        "SI_TEST_CFLAGS += -DEMPTY_OK=1\n"
+        "endif\n"
+        "SI_TEST_WEAK ?= 1\n"
+        "ifdef SI_TEST_WEAK\n"
+        "SI_TEST_CFLAGS += -DWEAK_IFDEF\n"
+        "else\n"
+        "SI_TEST_CFLAGS += -DWEAK_IFNDEF\n"
+        "endif\n"
+        "include extra.mk\n";
+    const char *extra_text = "SI_TEST_DEFINES += -DEXTRA=7\n";
+    StrList defines;
+    StrList weak;
+    StrList undefs;
+    StrList unknown;
+    char *err = NULL;
+    bool ok;
+
+    check(dir != NULL && makefile != NULL && extra != NULL,
+          "makefile macros: temp project");
+    if (!dir || !makefile || !extra) {
+        free(makefile);
+        free(extra);
+        return;
+    }
+    ok = file_write_atomic(makefile, mk_text, strlen(mk_text), &err) &&
+         file_write_atomic(extra, extra_text, strlen(extra_text), &err);
+    check(ok, "makefile macros: fixture written");
+    if (!ok) {
+        free(err);
+        free(makefile);
+        free(extra);
+        return;
+    }
+    strlist_init(&defines);
+    strlist_init(&weak);
+    strlist_init(&undefs);
+    strlist_init(&unknown);
+    check(compile_parse_makefile(dir, makefile, &defines, &weak, &undefs,
+                                 &unknown, &err),
+          "makefile macros: parsed");
+    check(mk_list_contains(&defines, "FIXED=2"),
+          "makefile macro: appended -D value");
+    check(mk_list_contains(&weak, "FEATURE_ESIM"),
+          "makefile macro: ?= default is weak");
+    check(!mk_list_contains(&defines, "FEATURE_ESIM=0"),
+          "makefile macro: ?= default is not a definite value");
+    check(mk_list_contains(&defines, "RTK=1"),
+          "makefile macro: known ifeq branch");
+    check(mk_list_contains(&defines, "EMPTY_OK=1"),
+          "makefile macro: empty-side ifeq compares empty strings");
+    check(mk_list_contains(&defines, "EXTRA=7"),
+          "makefile macro: included .mk parsed");
+    check(mk_list_contains(&undefs, "OLD"),
+          "makefile macro: -U captured");
+    check(mk_list_contains(&weak, "FROM_SHELL"),
+          "makefile macro: shell value is weak");
+    check(mk_list_contains(&unknown, "CONFLICT"),
+          "makefile macro: conflicting values stay unknown");
+    check(mk_list_contains(&unknown, "MAYBE_ON"),
+          "makefile macro: unknown branch is unknown");
+    check(!mk_list_contains(&defines, "MAYBE_ON"),
+          "makefile macro: unknown branch is not definite");
+    check(mk_list_contains(&unknown, "WEAK_IFDEF") &&
+          mk_list_contains(&unknown, "WEAK_IFNDEF"),
+          "makefile macro: weak ifdef keeps both branches undecided");
+    check(!mk_list_contains(&defines, "WEAK_IFDEF") &&
+          !mk_list_contains(&defines, "WEAK_IFNDEF"),
+          "makefile macro: weak ifdef never picks a definite branch");
+
+    strlist_free(&defines);
+    strlist_free(&weak);
+    strlist_free(&undefs);
+    strlist_free(&unknown);
+    free(err);
+    remove(makefile);
+    remove(extra);
+    rmdir(dir);
+    free(makefile);
+    free(extra);
+}
+#endif
 
 #ifndef _WIN32
 static void test_project_file_order(void)
@@ -5915,6 +6126,11 @@ int main(int argc, char **argv)
     test_syntax();
     test_syntax_inactive();
     test_syntax_build_macros();
+    test_syntax_weak_macros();
+    test_syntax_include_guard();
+#ifndef _WIN32
+    test_makefile_macros();
+#endif
     test_syntax_lists();
     test_type_keys();
     test_folds();

@@ -143,6 +143,7 @@ typedef struct {
     StrList types;
     StrList macros;
     StrList build_defines;
+    StrList build_weak_defines;
     StrList build_undefs;
     StrList build_unknowns;
     long long build_config_stamp;

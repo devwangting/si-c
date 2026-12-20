@@ -133,20 +133,24 @@ char *compile_find_program(const char *name)
 
 bool compile_has_makefile(const char *root)
 {
+    return compile_find_makefile(root) != NULL;
+}
+
+char *compile_find_makefile(const char *root)
+{
     static const char *const names[] = { "Makefile", "makefile",
         "GNUmakefile" };
     size_t i;
 
     if (!root || !*root)
-    return false;
+        return NULL;
     for (i = 0; i < SI_ARRAY_LEN(names); i++) {
         char *path = path_join(root, names[i]);
-        bool ok = path_is_file(path);
+        if (path_is_file(path))
+            return path;
         free(path);
-        if (ok)
-        return true;
     }
-    return false;
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -894,6 +898,7 @@ typedef struct {
     char *name;
     char *value;
     unsigned char state; /* 0 = undefined, 1 = defined, 2 = conflict */
+    bool weak;           /* defined, but the value is not statically known */
 } ParsedMacro;
 
 static char *shell_word(const char *line, size_t len, size_t *pos)
@@ -952,7 +957,7 @@ static ParsedMacro *parsed_find(ParsedMacro *items, size_t count,
 }
 
 static void parsed_add(ParsedMacro **items, size_t *count, size_t *cap,
-                       const char *spec, bool defined)
+                       const char *spec, bool defined, bool weak)
 {
     const char *eq = strchr(spec, '=');
     size_t name_len = eq ? (size_t)(eq - spec) : strlen(spec);
@@ -974,6 +979,7 @@ static void parsed_add(ParsedMacro **items, size_t *count, size_t *cap,
         m->name = name;
         m->value = value;
         m->state = defined ? 1 : 0;
+        m->weak = weak;
         return;
     }
     free(name);
@@ -996,6 +1002,8 @@ static void parsed_add(ParsedMacro **items, size_t *count, size_t *cap,
         free(value);
         return;
     }
+    if (weak)
+        m->weak = true;
     free(value);
 }
 
@@ -1034,14 +1042,16 @@ void compile_parse_macros(const char *log, StrList *defines, StrList *undefs,
                 word = shell_word(p, len, &pos);
                 if (word) {
                     if (*word)
-                        parsed_add(&items, &count, &cap, word, defined);
+                        parsed_add(&items, &count, &cap, word, defined,
+                                   false);
                     free(word);
                 }
                 continue;
             }
             if (word[0] == '-' && (word[1] == 'D' || word[1] == 'U') &&
                 word[2] != '\0')
-                parsed_add(&items, &count, &cap, word + 2, word[1] == 'D');
+                parsed_add(&items, &count, &cap, word + 2, word[1] == 'D',
+                           false);
             free(word);
         }
         p = line_end ? line_end + 1 : p + len;
@@ -1070,4 +1080,1046 @@ void compile_parse_macros(const char *log, StrList *defines, StrList *undefs,
         free(m->value);
     }
     free(items);
+}
+
+/* ------------------------------------------------------------------ */
+/* Makefile macro extraction                                          */
+/* ------------------------------------------------------------------ */
+
+#define MK_UNKNOWN_MARK '\x1f'
+#define MK_MAX_INCLUDE_DEPTH 16
+#define MK_MAX_INCLUDE_FILES 64
+#define MK_MAX_COND_DEPTH 64
+
+typedef struct {
+    char *name;
+    char *value;
+    bool simple;  /* := value is already expanded */
+    bool maybe;   /* assigned inside a conditional branch we cannot decide */
+    bool weak;    /* ?= default that the command line may override */
+} MkVar;
+
+typedef struct {
+    MkVar *vars;
+    size_t count;
+    size_t cap;
+    char *root;
+    char **files;
+    size_t file_count;
+    size_t file_cap;
+    /* Macros collected from flag assignments, with the condition state of the
+     * assignment.  Extracting at assignment time keeps a known -D from being
+     * tainted by a later assignment in an unknown conditional branch. */
+    ParsedMacro *macros;
+    size_t macro_count;
+    size_t macro_cap;
+    StrList macro_maybe;
+} MkParse;
+
+enum {
+    MK_COND_INACTIVE = 0,
+    MK_COND_ACTIVE = 1,
+    MK_COND_UNKNOWN = 2
+};
+
+typedef struct {
+    int parent;
+    int state;
+    bool taken;
+} MkCond;
+
+typedef enum {
+    MK_ASSIGN_RECURSIVE = 0,
+    MK_ASSIGN_SIMPLE,
+    MK_ASSIGN_DEFAULT,
+    MK_ASSIGN_APPEND,
+    MK_ASSIGN_SHELL
+} MkAssign;
+
+static MkVar *mk_var_find(MkParse *mk, const char *name, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < mk->count; i++) {
+        if (strlen(mk->vars[i].name) == len &&
+            memcmp(mk->vars[i].name, name, len) == 0)
+            return &mk->vars[i];
+    }
+    return NULL;
+}
+
+static MkVar *mk_var_slot(MkParse *mk, const char *name, size_t len)
+{
+    MkVar *v = mk_var_find(mk, name, len);
+
+    if (v)
+        return v;
+    if (mk->count == mk->cap) {
+        mk->cap = mk->cap ? mk->cap * 2 : 32;
+        mk->vars = xrealloc(mk->vars, mk->cap * sizeof(*mk->vars));
+    }
+    v = &mk->vars[mk->count++];
+    memset(v, 0, sizeof(*v));
+    v->name = xstrndup(name, len);
+    return v;
+}
+
+static void mk_parse_free(MkParse *mk)
+{
+    size_t i;
+
+    for (i = 0; i < mk->count; i++) {
+        free(mk->vars[i].name);
+        free(mk->vars[i].value);
+    }
+    free(mk->vars);
+    for (i = 0; i < mk->file_count; i++)
+        free(mk->files[i]);
+    free(mk->files);
+    for (i = 0; i < mk->macro_count; i++) {
+        free(mk->macros[i].name);
+        free(mk->macros[i].value);
+    }
+    free(mk->macros);
+    strlist_free(&mk->macro_maybe);
+    free(mk->root);
+    memset(mk, 0, sizeof(*mk));
+}
+
+static bool mk_ident(const char *s, size_t len)
+{
+    size_t i;
+
+    if (len == 0)
+        return false;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_'))
+        return false;
+    for (i = 1; i < len; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_'))
+            return false;
+    }
+    return true;
+}
+
+static const char *mk_find_close(const char *p, const char *end,
+                                 char open, char close)
+{
+    int level = 1;
+
+    while (p < end) {
+        if (*p == open) {
+            level++;
+        } else if (*p == close) {
+            level--;
+            if (level == 0)
+                return p;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static void mk_expand(MkParse *mk, const char *text, size_t len, int depth,
+                      Str *out)
+{
+    size_t i = 0;
+
+    if (depth > 24) {
+        str_putc(out, MK_UNKNOWN_MARK);
+        return;
+    }
+    while (i < len) {
+        if (text[i] != '$') {
+            str_putc(out, text[i++]);
+            continue;
+        }
+        if (i + 1 >= len) {
+            str_putc(out, MK_UNKNOWN_MARK);
+            i++;
+            continue;
+        }
+        if (text[i + 1] == '$') {
+            str_putc(out, '$');
+            i += 2;
+            continue;
+        }
+        if (text[i + 1] == '(' || text[i + 1] == '{') {
+            char open = text[i + 1];
+            char close = open == '(' ? ')' : '}';
+            const char *start = text + i + 2;
+            const char *close_p = mk_find_close(start, text + len, open, close);
+
+            if (!close_p) {
+                str_putc(out, MK_UNKNOWN_MARK);
+                break;
+            }
+            if (close_p > start) {
+                size_t n = (size_t)(close_p - start);
+                size_t k;
+                bool plain = true;
+
+                for (k = 0; k < n; k++) {
+                    if (!(isalnum((unsigned char)start[k]) ||
+                          start[k] == '_')) {
+                        plain = false;
+                        break;
+                    }
+                }
+                if (plain && n < 256) {
+                    char name[256];
+                    MkVar *v;
+
+                    memcpy(name, start, n);
+                    name[n] = '\0';
+                    v = mk_var_find(mk, name, n);
+                    if (v) {
+                        if (v->simple) {
+                            str_puts(out, v->value);
+                        } else {
+                            mk_expand(mk, v->value, strlen(v->value),
+                                      depth + 1, out);
+                        }
+                        if (v->maybe || v->weak)
+                            str_putc(out, MK_UNKNOWN_MARK);
+                    } else {
+                        const char *env = getenv(name);
+
+                        if (env)
+                            str_puts(out, env);
+                    }
+                } else {
+                    str_putc(out, MK_UNKNOWN_MARK);
+                }
+            } else {
+                str_putc(out, MK_UNKNOWN_MARK);
+            }
+            i = (size_t)(close_p - text) + 1;
+            continue;
+        }
+        str_putc(out, MK_UNKNOWN_MARK);
+        i += 2;
+    }
+}
+
+static void mk_trim(const char **start, const char **end)
+{
+    while (*start < *end && isspace((unsigned char)**start))
+        (*start)++;
+    while (*end > *start && isspace((unsigned char)(*end)[-1]))
+        (*end)--;
+}
+
+static char *mk_dup_trim(const char *start, const char *end)
+{
+    mk_trim(&start, &end);
+    return xstrndup(start, (size_t)(end - start));
+}
+
+static bool mk_starts_word(const char *p, const char *end, const char *word)
+{
+    size_t n = strlen(word);
+
+    return (size_t)(end - p) >= n && memcmp(p, word, n) == 0 &&
+           ((size_t)(end - p) == n || isspace((unsigned char)p[n]));
+}
+
+static void mk_next_word(const char **p, const char *end, const char **word,
+                         size_t *word_len, const char **rest)
+{
+    const char *s = *p;
+
+    while (s < end && isspace((unsigned char)*s))
+        s++;
+    *word = s;
+    while (s < end && !isspace((unsigned char)*s))
+        s++;
+    *word_len = (size_t)(s - *word);
+    *rest = s;
+    *p = s;
+}
+
+static int mk_state(const MkCond *stack, int n)
+{
+    return n > 0 ? stack[n - 1].state : MK_COND_ACTIVE;
+}
+
+static void mk_cond_push(MkCond *stack, int *n, int *ignored, int parent,
+                         int state)
+{
+    if (*n < MK_MAX_COND_DEPTH) {
+        MkCond *f = &stack[*n];
+
+        f->parent = parent;
+        f->state = state;
+        f->taken = state == MK_COND_ACTIVE;
+        (*n)++;
+    } else {
+        (*ignored)++;
+    }
+}
+
+static void mk_cond_else(MkCond *f)
+{
+    int state;
+
+    if (f->parent == MK_COND_INACTIVE) {
+        state = MK_COND_INACTIVE;
+    } else if (f->parent == MK_COND_UNKNOWN) {
+        state = MK_COND_UNKNOWN;
+    } else if (f->state == MK_COND_ACTIVE) {
+        state = MK_COND_INACTIVE;
+    } else if (f->state == MK_COND_INACTIVE) {
+        state = f->taken ? MK_COND_INACTIVE : MK_COND_ACTIVE;
+    } else {
+        state = f->taken ? MK_COND_INACTIVE : MK_COND_UNKNOWN;
+    }
+    f->state = state;
+}
+
+static bool mk_eval_ifeq(MkParse *mk, const char *rest, const char *end,
+                         bool *known, bool *equal)
+{
+    const char *p = rest;
+    char *a = NULL;
+    char *b = NULL;
+
+    *known = false;
+    *equal = false;
+    while (p < end && isspace((unsigned char)*p))
+        p++;
+    if (p < end && *p == '(') {
+        const char *close = mk_find_close(p + 1, end, '(', ')');
+        const char *comma = NULL;
+        const char *q;
+        int level = 0;
+
+        if (!close)
+            return false;
+        for (q = p + 1; q < close; q++) {
+            if (*q == '(')
+                level++;
+            else if (*q == ')')
+                level--;
+            else if (*q == ',' && level == 0) {
+                comma = q;
+                break;
+            }
+        }
+        if (!comma)
+            return false;
+        a = mk_dup_trim(p + 1, comma);
+        b = mk_dup_trim(comma + 1, close);
+    } else {
+        size_t pos = 0;
+        size_t n = (size_t)(end - rest);
+
+        a = shell_word(rest, n, &pos);
+        while (pos < n && isspace((unsigned char)rest[pos]))
+            pos++;
+        b = shell_word(rest, n, &pos);
+    }
+    if (a && b) {
+        Str ea;
+        Str eb;
+
+        str_init(&ea);
+        str_init(&eb);
+        mk_expand(mk, a, strlen(a), 0, &ea);
+        mk_expand(mk, b, strlen(b), 0, &eb);
+        if (!(ea.data && memchr(ea.data, MK_UNKNOWN_MARK, ea.len)) &&
+            !(eb.data && memchr(eb.data, MK_UNKNOWN_MARK, eb.len))) {
+            *known = true;
+            *equal = strcmp(ea.data ? ea.data : "",
+                            eb.data ? eb.data : "") == 0;
+        }
+        str_free(&ea);
+        str_free(&eb);
+    }
+    free(a);
+    free(b);
+    return true;
+}
+
+static bool mk_eval_ifdef(MkParse *mk, const char *rest, const char *end,
+                          bool *known, bool *defined)
+{
+    const char *p = rest;
+    const char *word = NULL;
+    size_t len = 0;
+
+    *known = false;
+    while (p < end && isspace((unsigned char)*p))
+        p++;
+    mk_next_word(&p, end, &word, &len, &rest);
+    if (!mk_ident(word, len))
+        return false;
+    {
+        char name[256];
+
+        if (len >= sizeof(name))
+            return false;
+        memcpy(name, word, len);
+        name[len] = '\0';
+        {
+            MkVar *v = mk_var_find(mk, name, len);
+
+            if (v) {
+                /* A weak value may be overridden to empty on the command
+                 * line, so ifdef cannot be decided statically. */
+                if (v->maybe || v->weak)
+                    return true;
+                *defined = v->value[0] != '\0';
+                *known = true;
+            } else {
+                const char *env = getenv(name);
+
+                *defined = env && *env;
+                *known = true;
+            }
+        }
+    }
+    return true;
+}
+
+static void mk_list_push_unique(StrList *list, const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i], name) == 0)
+            return;
+    }
+    strlist_push(list, name);
+}
+
+static void mk_macro_token(const char *spec, bool defined, bool maybe,
+                           bool force_weak, ParsedMacro **items,
+                           size_t *count, size_t *cap, StrList *maybe_names)
+{
+    const char *eq = strchr(spec, '=');
+    size_t name_len = eq ? (size_t)(eq - spec) : strlen(spec);
+    bool weak = force_weak || strchr(spec, MK_UNKNOWN_MARK) != NULL;
+
+    if (name_len == 0 || memchr(spec, MK_UNKNOWN_MARK, name_len))
+        return;
+    {
+        char *name = xstrndup(spec, name_len);
+
+        if (maybe) {
+            mk_list_push_unique(maybe_names, name);
+        } else if (!defined) {
+            if (!weak)
+                parsed_add(items, count, cap, name, false, false);
+        } else if (weak) {
+            parsed_add(items, count, cap, name, true, true);
+        } else {
+            parsed_add(items, count, cap, spec, true, false);
+        }
+        free(name);
+    }
+}
+
+static void mk_extract_macros(const char *text, size_t len, bool maybe,
+                              bool force_weak, ParsedMacro **items,
+                              size_t *count, size_t *cap,
+                              StrList *maybe_names)
+{
+    size_t pos = 0;
+
+    while (pos < len) {
+        char *word;
+
+        while (pos < len && isspace((unsigned char)text[pos]))
+            pos++;
+        if (pos >= len)
+            break;
+        word = shell_word(text, len, &pos);
+        if (!word)
+            break;
+        if (strcmp(word, "-D") == 0 || strcmp(word, "-U") == 0) {
+            bool defined = word[1] == 'D';
+
+            free(word);
+            while (pos < len && isspace((unsigned char)text[pos]))
+                pos++;
+            word = shell_word(text, len, &pos);
+            if (word) {
+                if (*word)
+                    mk_macro_token(word, defined, maybe, force_weak, items,
+                                   count, cap, maybe_names);
+                free(word);
+            }
+            continue;
+        }
+        if (word[0] == '-' && (word[1] == 'D' || word[1] == 'U') &&
+            word[2] != '\0')
+            mk_macro_token(word + 2, word[1] == 'D', maybe, force_weak, items,
+                           count, cap, maybe_names);
+        free(word);
+    }
+}
+
+static bool mk_flags_name(const char *name)
+{
+    static const char *const keys[] = {
+        "CPPFLAGS", "CFLAGS", "CXXFLAGS", "CCFLAGS", "DEFINES"
+    };
+    size_t i;
+
+    for (i = 0; i < SI_ARRAY_LEN(keys); i++) {
+        if (strstr(name, keys[i]))
+            return true;
+    }
+    return false;
+}
+
+static bool mk_parse_assignment(const char *start, const char *end,
+                                char **name_out, char **value_out,
+                                MkAssign *op_out)
+{
+    const char *p = start;
+    const char *eq = NULL;
+    MkAssign op = MK_ASSIGN_RECURSIVE;
+    const char *name_start;
+    const char *name_end;
+
+    while (p < end && isspace((unsigned char)*p))
+        p++;
+    for (;;) {
+        if (mk_starts_word(p, end, "override")) {
+            p += 8;
+            while (p < end && isspace((unsigned char)*p))
+                p++;
+        } else if (mk_starts_word(p, end, "export")) {
+            p += 6;
+            while (p < end && isspace((unsigned char)*p))
+                p++;
+        } else {
+            break;
+        }
+    }
+    name_start = p;
+    while (p < end && *p != '=' && *p != ':' && *p != '?' && *p != '+' &&
+           *p != '!')
+        p++;
+    if (p >= end)
+        return false;
+    name_end = p;
+    if (*p == '!') {
+        if (p + 1 >= end || p[1] != '=')
+            return false;
+        op = MK_ASSIGN_SHELL;
+        eq = p + 1;
+    } else if (*p == '+') {
+        if (p + 1 >= end || p[1] != '=')
+            return false;
+        op = MK_ASSIGN_APPEND;
+        eq = p + 1;
+    } else if (*p == '?') {
+        if (p + 1 >= end || p[1] != '=')
+            return false;
+        op = MK_ASSIGN_DEFAULT;
+        eq = p + 1;
+    } else if (*p == ':') {
+        if (p + 1 < end && p[1] == '=') {
+            op = MK_ASSIGN_SIMPLE;
+            eq = p + 1;
+        } else if (p + 2 < end && p[1] == ':' && p[2] == '=') {
+            op = MK_ASSIGN_SIMPLE;
+            eq = p + 2;
+        } else {
+            return false; /* target-specific or rule separator */
+        }
+    } else {
+        eq = p;
+    }
+    mk_trim(&name_start, &name_end);
+    if (!mk_ident(name_start, (size_t)(name_end - name_start)))
+        return false;
+    *name_out = xstrndup(name_start, (size_t)(name_end - name_start));
+    eq++;
+    while (eq < end && isspace((unsigned char)*eq))
+        eq++;
+    *value_out = xstrndup(eq, (size_t)(end - eq));
+    *op_out = op;
+    return true;
+}
+
+/*
+ * Expand one assignment chunk and collect the -D/-U macros it contributes.
+ * Extracting per assignment (rather than from the final variable value) keeps
+ * known flags from becoming "maybe" just because another branch appends to the
+ * same variable.
+ */
+static void mk_note_flags(MkParse *mk, const char *name, const char *value,
+                          bool maybe, bool force_weak)
+{
+    Str out;
+
+    if (!mk_flags_name(name))
+        return;
+    str_init(&out);
+    mk_expand(mk, value, strlen(value), 0, &out);
+    mk_extract_macros(out.data ? out.data : "", out.len, maybe, force_weak,
+                      &mk->macros, &mk->macro_count, &mk->macro_cap,
+                      &mk->macro_maybe);
+    str_free(&out);
+}
+
+static void mk_assign(MkParse *mk, const char *start, const char *end,
+                      bool maybe)
+{
+    char *name = NULL;
+    char *value = NULL;
+    MkAssign op;
+    MkVar *v;
+
+    if (!mk_parse_assignment(start, end, &name, &value, &op))
+        return;
+    v = mk_var_find(mk, name, strlen(name));
+    if (op == MK_ASSIGN_DEFAULT) {
+        if (v) {
+            free(name);
+            free(value);
+            return;
+        }
+        {
+            const char *env = getenv(name);
+
+            if (env) {
+                free(value);
+                value = xstrdup(env);
+            }
+        }
+        mk_note_flags(mk, name, value, maybe, true);
+        v = mk_var_slot(mk, name, strlen(name));
+        v->value = value;
+        v->simple = false;
+        v->weak = true;
+        v->maybe = maybe;
+        free(name);
+        return;
+    }
+    if (op == MK_ASSIGN_APPEND) {
+        if (!v) {
+            const char *env = getenv(name);
+
+            v = mk_var_slot(mk, name, strlen(name));
+            v->simple = false;
+            v->value = env ? xstrdup(env) : xstrdup("");
+        }
+        mk_note_flags(mk, name, value, maybe, false);
+        if (v->simple) {
+            Str out;
+            size_t old_len;
+
+            str_init(&out);
+            mk_expand(mk, value, strlen(value), 0, &out);
+            old_len = strlen(v->value);
+            v->value = xrealloc(v->value, old_len + out.len + 2);
+            v->value[old_len] = ' ';
+            memcpy(v->value + old_len + 1, out.data ? out.data : "",
+                   out.len + 1);
+            str_free(&out);
+        } else {
+            size_t old_len = strlen(v->value);
+            size_t add_len = strlen(value);
+
+            v->value = xrealloc(v->value, old_len + add_len + 2);
+            v->value[old_len] = ' ';
+            memcpy(v->value + old_len + 1, value, add_len + 1);
+        }
+        v->maybe = v->maybe || maybe;
+        free(name);
+        free(value);
+        return;
+    }
+    if (!v)
+        v = mk_var_slot(mk, name, strlen(name));
+    free(v->value);
+    if (op == MK_ASSIGN_SIMPLE) {
+        Str out;
+
+        str_init(&out);
+        mk_expand(mk, value, strlen(value), 0, &out);
+        v->value = xstrdup(out.data ? out.data : "");
+        str_free(&out);
+        v->simple = true;
+        mk_note_flags(mk, name, value, maybe, false);
+        free(value);
+    } else if (op == MK_ASSIGN_SHELL) {
+        /* A shell assignment can produce any flag string; stay conservative. */
+        v->value = xstrdup("\x1f");
+        v->simple = true;
+        free(value);
+    } else {
+        mk_note_flags(mk, name, value, maybe, false);
+        v->value = value;
+        v->simple = false;
+    }
+    v->maybe = v->maybe || maybe;
+    free(name);
+}
+
+static bool mk_file_seen(const MkParse *mk, const char *path)
+{
+    size_t i;
+
+    for (i = 0; i < mk->file_count; i++) {
+        if (strcmp(mk->files[i], path) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool mk_add_file(MkParse *mk, const char *path)
+{
+    if (mk_file_seen(mk, path))
+        return false;
+    if (mk->file_count >= MK_MAX_INCLUDE_FILES)
+        return false;
+    if (mk->file_count == mk->file_cap) {
+        mk->file_cap = mk->file_cap ? mk->file_cap * 2 : 8;
+        mk->files = xrealloc(mk->files, mk->file_cap * sizeof(*mk->files));
+    }
+    mk->files[mk->file_count++] = xstrdup(path);
+    return true;
+}
+
+static bool mk_parse_file(MkParse *mk, const char *path, int depth);
+
+static void mk_process_include(MkParse *mk, const char *rest,
+                               const char *end, int depth)
+{
+    Str expanded;
+    const char *p;
+    const char *stop;
+
+    str_init(&expanded);
+    mk_expand(mk, rest, (size_t)(end - rest), 0, &expanded);
+    if (expanded.data && memchr(expanded.data, MK_UNKNOWN_MARK,
+                                expanded.len)) {
+        str_free(&expanded);
+        return;
+    }
+    p = expanded.data;
+    stop = expanded.data + expanded.len;
+    while (p < stop) {
+        const char *word;
+        size_t len;
+        char *name;
+        char *path;
+
+        while (p < stop && isspace((unsigned char)*p))
+            p++;
+        if (p >= stop)
+            break;
+        word = p;
+        while (p < stop && !isspace((unsigned char)*p))
+            p++;
+        len = (size_t)(p - word);
+        name = xstrndup(word, len);
+        path = name[0] == '/' ? xstrdup(name) : path_join(mk->root, name);
+        if (path_is_file(path)) {
+            char *abs = path_abs(path);
+
+            if (abs && mk_add_file(mk, abs))
+                mk_parse_file(mk, abs, depth + 1);
+            free(abs);
+        }
+        free(path);
+        free(name);
+    }
+    str_free(&expanded);
+}
+
+static void mk_handle_line(MkParse *mk, const char *line, size_t len,
+                           int depth, MkCond *stack, int *nstack,
+                           int *ignored, bool *in_define)
+{
+    const char *word = NULL;
+    const char *rest = NULL;
+    size_t word_len = 0;
+    const char *p = line;
+    const char *end = line + len;
+    int state = mk_state(stack, *nstack);
+
+    while (p < end && isspace((unsigned char)*p))
+        p++;
+    if (p >= end)
+        return;
+    if (*p == '#')
+        return;
+    if (*in_define) {
+        if (mk_starts_word(p, end, "endef"))
+            *in_define = false;
+        return;
+    }
+    mk_next_word(&p, end, &word, &word_len, &rest);
+    if (word_len == 5 && memcmp(word, "define", 5) == 0) {
+        *in_define = true;
+        return;
+    }
+    if (word_len == 4 && memcmp(word, "ifeq", 4) == 0) {
+        int parent = state;
+        int next = parent == MK_COND_INACTIVE ? MK_COND_INACTIVE :
+                   MK_COND_UNKNOWN;
+        bool known = false;
+        bool equal = false;
+
+        if (parent != MK_COND_INACTIVE &&
+            mk_eval_ifeq(mk, rest, end, &known, &equal)) {
+            if (known)
+                next = equal ? MK_COND_ACTIVE : MK_COND_INACTIVE;
+            if (parent == MK_COND_UNKNOWN && next == MK_COND_ACTIVE)
+                next = MK_COND_UNKNOWN;
+        }
+        mk_cond_push(stack, nstack, ignored, parent, next);
+        return;
+    }
+    if (word_len == 5 && memcmp(word, "ifneq", 5) == 0) {
+        int parent = state;
+        int next = parent == MK_COND_INACTIVE ? MK_COND_INACTIVE :
+                   MK_COND_UNKNOWN;
+        bool known = false;
+        bool equal = false;
+
+        if (parent != MK_COND_INACTIVE &&
+            mk_eval_ifeq(mk, rest, end, &known, &equal)) {
+            if (known)
+                next = equal ? MK_COND_INACTIVE : MK_COND_ACTIVE;
+            if (parent == MK_COND_UNKNOWN && next == MK_COND_ACTIVE)
+                next = MK_COND_UNKNOWN;
+        }
+        mk_cond_push(stack, nstack, ignored, parent, next);
+        return;
+    }
+    if (word_len == 5 && memcmp(word, "ifdef", 5) == 0) {
+        int parent = state;
+        int next = parent == MK_COND_INACTIVE ? MK_COND_INACTIVE :
+                   MK_COND_UNKNOWN;
+        bool known = false;
+        bool defined = false;
+
+        if (parent != MK_COND_INACTIVE &&
+            mk_eval_ifdef(mk, rest, end, &known, &defined) && known)
+            next = defined ? MK_COND_ACTIVE : MK_COND_INACTIVE;
+        if (parent == MK_COND_UNKNOWN && next == MK_COND_ACTIVE)
+            next = MK_COND_UNKNOWN;
+        mk_cond_push(stack, nstack, ignored, parent, next);
+        return;
+    }
+    if (word_len == 6 && memcmp(word, "ifndef", 6) == 0) {
+        int parent = state;
+        int next = parent == MK_COND_INACTIVE ? MK_COND_INACTIVE :
+                   MK_COND_UNKNOWN;
+        bool known = false;
+        bool defined = false;
+
+        if (parent != MK_COND_INACTIVE &&
+            mk_eval_ifdef(mk, rest, end, &known, &defined) && known)
+            next = defined ? MK_COND_INACTIVE : MK_COND_ACTIVE;
+        if (parent == MK_COND_UNKNOWN && next == MK_COND_ACTIVE)
+            next = MK_COND_UNKNOWN;
+        mk_cond_push(stack, nstack, ignored, parent, next);
+        return;
+    }
+    if (word_len == 4 && memcmp(word, "else", 4) == 0) {
+        MkCond *f;
+
+        if (*ignored > 0 || *nstack == 0)
+            return;
+        f = &stack[*nstack - 1];
+        mk_cond_else(f);
+        while (rest < end && isspace((unsigned char)*rest))
+            rest++;
+        if (rest >= end) {
+            if (f->state == MK_COND_ACTIVE)
+                f->taken = true;
+            return;
+        }
+        {
+            const char *p2 = rest;
+            const char *w2 = NULL;
+            const char *r2 = NULL;
+            size_t w2_len = 0;
+
+            mk_next_word(&p2, end, &w2, &w2_len, &r2);
+            if (f->state == MK_COND_ACTIVE) {
+                bool known = false;
+                bool equal = false;
+                bool defined = false;
+
+                if (w2_len == 4 && memcmp(w2, "ifeq", 4) == 0) {
+                    known = mk_eval_ifeq(mk, r2, end, &known, &equal) &&
+                            known;
+                    f->state = known ?
+                               (equal ? MK_COND_ACTIVE : MK_COND_INACTIVE) :
+                               MK_COND_UNKNOWN;
+                } else if (w2_len == 5 && memcmp(w2, "ifneq", 5) == 0) {
+                    known = mk_eval_ifeq(mk, r2, end, &known, &equal) &&
+                            known;
+                    f->state = known ?
+                               (equal ? MK_COND_INACTIVE : MK_COND_ACTIVE) :
+                               MK_COND_UNKNOWN;
+                } else if (w2_len == 5 && memcmp(w2, "ifdef", 5) == 0) {
+                    known = mk_eval_ifdef(mk, r2, end, &known, &defined) &&
+                            known;
+                    f->state = known ?
+                               (defined ? MK_COND_ACTIVE : MK_COND_INACTIVE) :
+                               MK_COND_UNKNOWN;
+                } else if (w2_len == 6 && memcmp(w2, "ifndef", 6) == 0) {
+                    known = mk_eval_ifdef(mk, r2, end, &known, &defined) &&
+                            known;
+                    f->state = known ?
+                               (defined ? MK_COND_INACTIVE : MK_COND_ACTIVE) :
+                               MK_COND_UNKNOWN;
+                } else {
+                    f->state = MK_COND_UNKNOWN;
+                }
+                if (f->state == MK_COND_ACTIVE)
+                    f->taken = true;
+            } else if (f->state == MK_COND_UNKNOWN) {
+                f->state = MK_COND_UNKNOWN;
+            }
+        }
+        return;
+    }
+    if (word_len == 5 && memcmp(word, "endif", 5) == 0) {
+        if (*ignored > 0)
+            (*ignored)--;
+        else if (*nstack > 0)
+            (*nstack)--;
+        return;
+    }
+    if (word_len == 7 && memcmp(word, "include", 7) == 0) {
+        if (state == MK_COND_ACTIVE && depth < MK_MAX_INCLUDE_DEPTH)
+            mk_process_include(mk, rest, end, depth);
+        return;
+    }
+    if ((word_len == 8 && memcmp(word, "-include", 8) == 0) ||
+        (word_len == 8 && memcmp(word, "sinclude", 8) == 0)) {
+        if (state == MK_COND_ACTIVE && depth < MK_MAX_INCLUDE_DEPTH)
+            mk_process_include(mk, rest, end, depth);
+        return;
+    }
+    if (state == MK_COND_INACTIVE)
+        return;
+    if (*p == '\0')
+        return;
+    mk_assign(mk, line, end, state == MK_COND_UNKNOWN);
+}
+
+static bool mk_parse_file(MkParse *mk, const char *path, int depth)
+{
+    char *text = NULL;
+    size_t len = 0;
+    const char *p;
+    const char *end;
+    Str logical;
+    MkCond stack[MK_MAX_COND_DEPTH];
+    int nstack = 0;
+    int ignored = 0;
+    bool in_define = false;
+
+    if (depth > MK_MAX_INCLUDE_DEPTH)
+        return false;
+    if (!file_read_all(path, SI_MAX_FILE_SIZE, &text, &len, NULL))
+        return false;
+    str_init(&logical);
+    p = text;
+    end = text + len;
+    while (p < end) {
+        const char *line_end = memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = line_end ? (size_t)(line_end - p) : (size_t)(end - p);
+
+        if (line_len > 0 && p[line_len - 1] == '\r')
+            line_len--;
+        if (line_len > 0 && p[0] != '\t') {
+            str_append(&logical, p, line_len);
+            if (line_len > 0 && logical.data[logical.len - 1] == '\\') {
+                logical.len--;
+                logical.data[logical.len] = '\0';
+                str_putc(&logical, ' ');
+                p = line_end ? line_end + 1 : end;
+                continue;
+            }
+        } else if (line_len > 0) {
+            str_clear(&logical);
+        }
+        {
+            size_t i;
+            bool escaped = false;
+            size_t cut = logical.len;
+
+            for (i = 0; i < logical.len; i++) {
+                if (logical.data[i] == '\\') {
+                    escaped = !escaped;
+                    continue;
+                }
+                if (logical.data[i] == '#' && !escaped) {
+                    cut = i;
+                    break;
+                }
+                escaped = false;
+            }
+            if (cut < logical.len)
+                logical.len = cut;
+        }
+        if (logical.len > 0 && logical.data[0] != '\t')
+            mk_handle_line(mk, logical.data, logical.len, depth, stack,
+                           &nstack, &ignored, &in_define);
+        str_clear(&logical);
+        p = line_end ? line_end + 1 : end;
+    }
+    str_free(&logical);
+    free(text);
+    return true;
+}
+
+bool compile_parse_makefile(const char *root, const char *path,
+                            StrList *defines, StrList *weak_defines,
+                            StrList *undefs, StrList *unknowns, char **err)
+{
+    MkParse mk;
+    size_t i;
+    bool ok;
+
+    memset(&mk, 0, sizeof(mk));
+    mk.root = root ? path_abs(root) : NULL;
+    if (!mk.root)
+        mk.root = xstrdup(root ? root : ".");
+    strlist_init(&mk.macro_maybe);
+    ok = mk_parse_file(&mk, path, 0);
+    if (!ok && err)
+        set_err(err, "cannot read %s", path);
+    for (i = 0; i < mk.macro_count; i++) {
+        ParsedMacro *m = &mk.macros[i];
+
+        if (m->state == 2) {
+            mk_list_push_unique(unknowns, m->name);
+        } else if (m->state == 1) {
+            if (m->weak) {
+                /* Definitely defined, but the value comes from the shell. */
+                mk_list_push_unique(weak_defines, m->name);
+            } else if (m->value) {
+                char *entry = xasprintf("%s=%s", m->name, m->value);
+
+                strlist_push(defines, entry);
+                free(entry);
+            } else {
+                strlist_push(defines, m->name);
+            }
+        } else {
+            mk_list_push_unique(undefs, m->name);
+        }
+    }
+    for (i = 0; i < mk.macro_maybe.count; i++)
+        mk_list_push_unique(unknowns, mk.macro_maybe.items[i]);
+    strlist_sort(defines);
+    strlist_sort(weak_defines);
+    strlist_sort(undefs);
+    strlist_sort(unknowns);
+    mk_parse_free(&mk);
+    return ok;
 }

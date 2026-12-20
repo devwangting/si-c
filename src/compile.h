@@ -38,6 +38,8 @@ bool compile_is_source(const char *path);
 bool compile_is_cxx_source(const char *path);
 char *compile_find_program(const char *name);
 bool compile_has_makefile(const char *root);
+/* Return the first existing root Makefile (caller frees), or NULL. */
+char *compile_find_makefile(const char *root);
 
 bool compile_plan_make(const char *root, const char *make_program,
 CompilePlan *plan, char **err);
@@ -70,5 +72,19 @@ void compile_sanitize_append(Str *out, const char *data, size_t len);
  */
 void compile_parse_macros(const char *log, StrList *defines, StrList *undefs,
                           StrList *unknowns);
+
+/*
+ * Heuristically evaluate a project Makefile and collect -D/-U macros from
+ * compilation flag variables (CPPFLAGS, CFLAGS, CXXFLAGS, DEFINES and names
+ * containing them).  Includes are followed inside the project, simple
+ * variable references are expanded, and conditionals are evaluated when
+ * possible.  Macros whose value is not statically known are reported in
+ * weak_defines (defined, value unknown); macros that may or may not be
+ * defined are reported in unknowns.  No shell command is executed.
+ */
+bool compile_parse_makefile(const char *root, const char *path,
+                            StrList *defines, StrList *weak_defines,
+                            StrList *undefs, StrList *unknowns,
+                            char **err);
 
 #endif /* SI_COMPILE_H */

@@ -105,6 +105,7 @@ int main(int argc, char **argv)
     memset(&a, 0, sizeof(a));
     strlist_init(&a.recent_projects);
     strlist_init(&a.build_defines);
+    strlist_init(&a.build_weak_defines);
     strlist_init(&a.build_undefs);
     strlist_init(&a.build_unknowns);
     state_positions_init(&a.positions);
@@ -2521,9 +2522,10 @@ int main(int argc, char **argv)
     free(a.home.path);
     str_free(&a.compile_log);
     strlist_free(&a.build_defines);
+    strlist_free(&a.build_weak_defines);
     strlist_free(&a.build_undefs);
     strlist_free(&a.build_unknowns);
-    syntax_set_build_macros(NULL, NULL, NULL);
+    syntax_set_build_macros(NULL, NULL, NULL, NULL);
     state_positions_free(&a.positions);
     strlist_free(&a.recent_projects);
     strlist_free(&a.globals);

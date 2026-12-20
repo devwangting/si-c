@@ -38,7 +38,15 @@ typedef struct {
 void syntax_init(SyntaxCache *syn);
 void syntax_free(SyntaxCache *syn);
 void syntax_set_project_macros(const StrList *macros);
-void syntax_set_build_macros(const StrList *defines, const StrList *undefs,
+/*
+ * defines:        definitely defined, value known (NAME or NAME=VALUE)
+ * weak_defines:   definitely defined, value not statically known (NAME)
+ * undefs:         definitely undefined
+ * unknowns:       may be defined or undefined
+ */
+void syntax_set_build_macros(const StrList *defines,
+                             const StrList *weak_defines,
+                             const StrList *undefs,
                              const StrList *unknowns);
 void syntax_ensure(SyntaxCache *syn, Buffer *b);
 int syntax_line_spans(SyntaxCache *syn, Buffer *b, int line,
