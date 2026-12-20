@@ -1220,7 +1220,7 @@ static void draw_relations_missing(App *a, Str *out, int top, int pane_h)
         sgr_move(out, top + 2, x0);
         sgr_bg(out, a->theme.panel);
         sgr_fg(out, a->theme.dim);
-        draw_center(out, "Press Alt/Opt+R to build", a->rw);
+        draw_center(out, "Press Ctrl+R, or Project > Build Relations", a->rw);
         sgr_reset(out);
     }
     if (pane_h > 3) {
@@ -2148,8 +2148,11 @@ static void draw_large_project_prompt(App *a, Str *out)
     "This keeps opening a very large tree responsive.",
     a->theme.dim);
     dialog_text_row(a, out, x + 2, y + 7, content,
-    "Alt/Opt+R: build now  Enter: browse without it",
+    "Enter: build now   Esc: browse without it",
     a->theme.fg);
+    dialog_text_row(a, out, x + 2, y + 8, content,
+    "Project > Build Relations (or Ctrl+R) builds later",
+    a->theme.dim);
     a->show_cursor = false;
 }
 
@@ -2504,7 +2507,7 @@ static const char *const help_lines[] = {
     "Ctrl+F5 Compile",   "Ctrl+F10 Fwd",      "Ctrl+G Goto line",
     "Ctrl+H Help",       "Ctrl+K Kill line",  "Ctrl+N New proj",
     "Ctrl+O Open proj",  "Ctrl+P Symbols",    "Ctrl+Q Quit",
-    "Ctrl+R Call flow",  "Ctrl+S Save",       "Ctrl+T Cycle focus",
+    "Ctrl+R Flow/Build", "Ctrl+S Save",       "Ctrl+T Cycle focus",
     "Ctrl+U Kill start", "Ctrl+V Paste",      "Ctrl+Y Redo",
     "Ctrl+Z Undo",       "Alt/Opt+M Menu",    "Alt/Opt+R Rebuild",
     "Enter Confirm",     "Esc Cancel",        "PgUp/PgDn Scroll",

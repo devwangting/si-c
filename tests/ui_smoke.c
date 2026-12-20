@@ -214,6 +214,13 @@ int main(int argc, char **argv)
         app_render(&a);
     }
     {
+        a.relations_pending = false;
+        key(&a, 18, NULL);
+        check(a.relations_pending,
+              "Ctrl+R queues relations when CALL FLOW needs them");
+        a.relations_pending = false;
+    }
+    {
         a.relations_large_prompt = true;
         a.relations_pending = false;
         key(&a, KEY_ALT_CHAR, "r");
@@ -222,6 +229,23 @@ int main(int argc, char **argv)
         check(a.relations_pending,
               "Alt+R queues the relation rebuild");
         a.relations_pending = false;
+    }
+    {
+        a.relations_large_prompt = true;
+        a.relations_pending = false;
+        key(&a, KEY_ENTER, NULL);
+        check(!a.relations_large_prompt,
+              "large project prompt accepts Enter");
+        check(a.relations_pending,
+              "Enter queues the relation rebuild");
+        a.relations_pending = false;
+    }
+    {
+        a.relations_large_prompt = true;
+        a.relations_pending = false;
+        key(&a, KEY_ESC, NULL);
+        check(!a.relations_large_prompt && !a.relations_pending,
+              "Esc skips relations without queuing a build");
     }
     {
         char *rerr = NULL;
@@ -881,6 +905,38 @@ int main(int argc, char **argv)
             check(saw_ref, "file-scope table edge is marked [ref]");
             check(saw_table, "file-scope table edge names the table");
             app_render(&a); /* exercise file-scope reference rendering */
+        }
+    }
+    {
+        BufMatch im;
+        size_t vi;
+        bool saw_indirect = false;
+        bool saw_dispatch = false;
+        bool found = buf_find(b, "demo_dispatch_target", 0, true, false,
+                              &im);
+        /* Skip the prototype and the table registration. */
+        found = found && buf_find(b, "demo_dispatch_target", im.pos + im.len,
+                                   true, false, &im);
+        found = found && buf_find(b, "demo_dispatch_target", im.pos + im.len,
+                                   true, false, &im);
+        check(found, "find indirect dispatch target definition");
+        if (found) {
+            b->cursor = (int)im.pos + 3;
+            app_update_info(&a);
+            app_show_context(&a);
+            check(a.view.kind == VIEW_CONTEXT &&
+                      strstr(a.view.title, "demo_dispatch_target") != NULL,
+                  "indirect dispatch target call flow");
+            for (vi = 0; vi < a.view.count; vi++) {
+                const char *label = a.view.items[vi].label;
+                if (strstr(label, "[indirect]") != NULL)
+                    saw_indirect = true;
+                if (strstr(label, "demo_dispatch_call") != NULL)
+                    saw_dispatch = true;
+            }
+            check(saw_indirect, "member call edge is marked [indirect]");
+            check(saw_dispatch, "member call edge names the dispatcher");
+            app_render(&a); /* exercise indirect caller rendering */
         }
     }
 
@@ -1883,6 +1939,19 @@ int main(int argc, char **argv)
     check(app_menu_group_size(4) == 2 &&
               strcmp(app_menu_item_label(4, 1), "Quit") == 0,
           "Help menu keeps Quit");
+    check(app_menu_group_size(0) == 5 &&
+              strcmp(app_menu_item_label(0, 4), "Build Relations") == 0,
+          "Project menu exposes Build Relations");
+    {
+        a.menu_active = true;
+        a.menu_group = 0;
+        a.menu_sel = 4;
+        a.relations_pending = false;
+        key(&a, KEY_ENTER, NULL);
+        check(!a.menu_active && a.relations_pending,
+              "Project > Build Relations queues the rebuild");
+        a.relations_pending = false;
+    }
     key(&a, KEY_ALT_CHAR, "m");
     check(a.menu_active, "Alt+M opens menu");
     app_render(&a);

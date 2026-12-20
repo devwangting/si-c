@@ -262,11 +262,27 @@ static int demo_handler_kappa(int x);
 static int demo_handler_mu(int x);
 static int demo_handler_nu(int x);
 static int demo_handler_lambda(int x);
+static int demo_handler_xi(int x);
+static int demo_dispatch_target(int x);
 static int demo_if0_after(int x);
 
 static demo_entry_t demo_table[] = {
     {"alpha", demo_handler_alpha},
     {"beta", demo_handler_beta},
+};
+
+static demo_entry_t demo_dupe_table[] = {
+    {"xi-one", demo_handler_xi},
+    {"xi-two", demo_handler_xi},
+};
+
+typedef struct {
+    const char *name;
+    int (*fn)(int);
+} demo_dispatch_entry_t;
+
+static demo_dispatch_entry_t demo_dispatch_table[] = {
+    {"target", demo_dispatch_target},
 };
 
 #define DEMO_TABLE_MAX 4
@@ -393,6 +409,21 @@ static int demo_handler_kappa(int x)
 static int demo_handler_lambda(int x)
 {
     return x + 110;
+}
+
+static int demo_handler_xi(int x)
+{
+    return x + 140;
+}
+
+static int demo_dispatch_target(int x)
+{
+    return x + 150;
+}
+
+static int demo_dispatch_call(int idx)
+{
+    return demo_dispatch_table[idx].fn(1);
 }
 
 static int demo_handler_mu(int x)

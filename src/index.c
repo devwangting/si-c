@@ -10,6 +10,7 @@ typedef struct {
     int line;
     int col;
     bool is_reference;
+    bool is_indirect;
 } CallEdge;
 
 struct CallGraph {
@@ -18,9 +19,35 @@ struct CallGraph {
     size_t cap;
 };
 
+/* A call through a member of a global table, resolved after the file pass. */
+typedef struct {
+    int caller;
+    int table;
+    int file_index;
+    int line;
+    int col;
+} IndirectCall;
+
+/* A [ref] target registered in a table; sorted by caller for lookup. */
+typedef struct {
+    int caller;
+    int callee;
+} RefTarget;
+
+static int cmp_ref_target(const void *a, const void *b)
+{
+    const RefTarget *x = a;
+    const RefTarget *y = b;
+    if (x->caller != y->caller)
+        return x->caller < y->caller ? -1 : 1;
+    if (x->callee != y->callee)
+        return x->callee < y->callee ? -1 : 1;
+    return 0;
+}
+
 static void callgraph_free(CallGraph *g);
 static void callgraph_add(CallGraph *g, int caller, int callee, int fi,
-int line, int col, bool is_reference);
+int line, int col, bool is_reference, bool is_indirect);
 
 /* ------------------------------------------------------------------ */
 /* Lists                                                               */
@@ -6063,7 +6090,7 @@ void project_free(Project *p)
 /* ------------------------------------------------------------------ */
 
 #define SI_CACHE_MAGIC "SICACH2\0"
-#define SI_CACHE_VERSION 9u
+#define SI_CACHE_VERSION 10u
 
 static bool cache_write(FILE *f, const void *data, size_t len)
 {
@@ -6197,7 +6224,8 @@ bool project_cache_save(const Project *p, char **err)
             cache_i32(f, e->file_index) &&
             cache_i32(f, e->line) &&
             cache_i32(f, e->col) &&
-            cache_u32(f, e->is_reference ? 1u : 0u);
+            cache_u32(f, e->is_reference ? 1u : 0u) &&
+            cache_u32(f, e->is_indirect ? 1u : 0u);
         }
     }
     for (i = 0; ok && i < p->var_use_count; i++) {
@@ -6351,16 +6379,18 @@ ProjectProgress progress, void *ud)
         for (i = 0; i < nedges; i++) {
             int32_t caller, callee, fi, line, col;
             uint32_t is_reference;
+            uint32_t is_indirect;
             if (!cache_rd_i32(f, &caller) || !cache_rd_i32(f, &callee) ||
             !cache_rd_i32(f, &fi) || !cache_rd_i32(f, &line) ||
             !cache_rd_i32(f, &col) ||
-            !cache_rd_u32(f, &is_reference))
+            !cache_rd_u32(f, &is_reference) ||
+            !cache_rd_u32(f, &is_indirect))
             {
                 ok = false;
                 break;
             }
             callgraph_add(p->call_graph, caller, callee, fi, line, col,
-            is_reference != 0);
+            is_reference != 0, is_indirect != 0);
             if (progress && (i % 4096) == 0)
             progress(ud, nfiles, nsyms, "reading .si-index");
         }
@@ -7006,7 +7036,7 @@ static bool int_contains(const IntList *l, int value)
 }
 
 static void callgraph_add(CallGraph *g, int caller, int callee, int fi,
-int line, int col, bool is_reference)
+int line, int col, bool is_reference, bool is_indirect)
 {
     size_t i;
     if (caller == callee)
@@ -7015,7 +7045,8 @@ int line, int col, bool is_reference)
         CallEdge *e = &g->items[i];
         if (e->caller == caller && e->callee == callee &&
         e->file_index == fi && e->line == line && e->col == col &&
-        e->is_reference == is_reference)
+        e->is_reference == is_reference &&
+        e->is_indirect == is_indirect)
         return;
     }
     if (g->count == g->cap) {
@@ -7028,6 +7059,7 @@ int line, int col, bool is_reference)
     g->items[g->count].line = line;
     g->items[g->count].col = col;
     g->items[g->count].is_reference = is_reference;
+    g->items[g->count].is_indirect = is_indirect;
     g->count++;
 }
 
@@ -8010,6 +8042,58 @@ static bool token_starts_call(const char *src, const Lexer *lx, int ti)
 }
 
 /*
+ * Recognize a call through a member of a table-like object:
+ *
+ *   at_table[idx].handler(...)
+ *   table[i]->fn(...)
+ *   matrix[i][j].run(...)
+ *
+ * The base identifier is returned by the caller's variable lookup.  Only
+ * the shape is recognized here; whether the member really holds a function
+ * pointer is decided after the relation pass from the table's [ref] edges.
+ */
+static bool token_is_indirect_member_call(const char *src, const Lexer *lx,
+                                          int ti)
+{
+    int i;
+    if (ti > 0 &&
+        (tok_is_punct(src, &lx->toks[ti - 1], '.') ||
+         tok_is_arrow(src, &lx->toks[ti - 1]) ||
+         tok_is_scope(src, &lx->toks[ti - 1])))
+        return false;
+    i = ti + 1;
+    while (i < lx->count && tok_is_punct(src, &lx->toks[i], '[')) {
+        int depth = 0;
+        while (i < lx->count) {
+            if (tok_is_punct(src, &lx->toks[i], '[')) {
+                depth++;
+                i++;
+            } else if (tok_is_punct(src, &lx->toks[i], ']')) {
+                depth--;
+                i++;
+                if (depth == 0)
+                    break;
+            } else {
+                i++;
+            }
+        }
+        if (depth != 0)
+            return false;
+    }
+    if (i >= lx->count)
+        return false;
+    if (tok_is_punct(src, &lx->toks[i], '.') ||
+        tok_is_arrow(src, &lx->toks[i]))
+        i++;
+    else
+        return false;
+    if (i >= lx->count || lx->toks[i].kind != TK_IDENT)
+        return false;
+    i++;
+    return i < lx->count && tok_is_punct(src, &lx->toks[i], '(');
+}
+
+/*
  * A goto target shares the ordinary identifier namespace with functions but
  * is not a function value.  The local-name scanner used to record `goto
  * target;` as a local declaration, which then shadowed a real call to a
@@ -8132,6 +8216,9 @@ ProjectProgress progress, void *ud)
     size_t vi;
     LocalNames locals;
     int locals_owner = -1;
+    IndirectCall *indirects = NULL;
+    size_t nindirect = 0;
+    size_t cindirect = 0;
 
     memset(g, 0, sizeof(*g));
     memset(&locals, 0, sizeof(locals));
@@ -8362,7 +8449,7 @@ ProjectProgress progress, void *ud)
                 lx.count, ti, (int)fi, "");
                 if (ci >= 0)
                 callgraph_add(g, global_owner, ci, (int)fi, t->line,
-                t->col, !is_call);
+                t->col, !is_call, false);
                 continue;
             }
 
@@ -8418,6 +8505,21 @@ ProjectProgress progress, void *ud)
                     if (var >= 0) {
                         varuse_add(p, var, cur_sym, (int)fi,
                         t->line, t->col);
+                        if (!local_names_has(&locals, src + t->start,
+                                             t->len) &&
+                            token_is_indirect_member_call(src, &lx, ti)) {
+                            if (nindirect == cindirect) {
+                                cindirect = cindirect ? cindirect * 2 : 64;
+                                indirects = xrealloc(indirects,
+                                cindirect * sizeof(*indirects));
+                            }
+                            indirects[nindirect].caller = cur_sym;
+                            indirects[nindirect].table = var;
+                            indirects[nindirect].file_index = (int)fi;
+                            indirects[nindirect].line = t->line;
+                            indirects[nindirect].col = t->col;
+                            nindirect++;
+                        }
                         handled = true;
                     }
                 }
@@ -8468,7 +8570,7 @@ ProjectProgress progress, void *ud)
                             continue; /* self-recursion is not useful */
                         }
                         callgraph_add(g, cur_sym, ci, (int)fi, t->line,
-                        t->col, !is_call);
+                        t->col, !is_call, false);
                     }
                 }
             }
@@ -8479,6 +8581,7 @@ ProjectProgress progress, void *ud)
         !progress(ud, fi + 1, p->sym_count, p->files[fi].rel))
         {
             local_names_free(&locals);
+            free(indirects);
             free(vars);
             free(funcs);
             free(macros);
@@ -8486,6 +8589,57 @@ ProjectProgress progress, void *ud)
             return false;
         }
     }
+    /*
+     * Resolve `table[i].fn(...)` to every function registered in that
+     * table.  This is deliberately conservative: a dynamic index is not
+     * evaluated, and a table with several function-pointer members may
+     * over-approximate.  It gives CALL FLOW the actual dispatch function
+     * instead of only the table's registration site.  The references are
+     * sorted by table symbol so a project with many dispatch sites does
+     * not scan the whole edge list once per site.
+     */
+    if (nindirect > 0) {
+        RefTarget *refs = NULL;
+        size_t nrefs = 0;
+        size_t ei;
+        size_t k;
+        for (ei = 0; ei < g->count; ei++) {
+            if (g->items[ei].is_reference)
+                nrefs++;
+        }
+        if (nrefs > 0) {
+            size_t ri = 0;
+            refs = xmalloc(nrefs * sizeof(*refs));
+            for (ei = 0; ei < g->count; ei++) {
+                const CallEdge *e = &g->items[ei];
+                if (!e->is_reference)
+                    continue;
+                refs[ri].caller = e->caller;
+                refs[ri].callee = e->callee;
+                ri++;
+            }
+            qsort(refs, nrefs, sizeof(*refs), cmp_ref_target);
+            for (k = 0; k < nindirect; k++) {
+                const IndirectCall *ic = &indirects[k];
+                size_t lo = 0;
+                size_t hi = nrefs;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (refs[mid].caller < ic->table)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                for (; lo < nrefs && refs[lo].caller == ic->table; lo++) {
+                    callgraph_add(g, ic->caller, refs[lo].callee,
+                                  ic->file_index, ic->line, ic->col,
+                                  false, true);
+                }
+            }
+            free(refs);
+        }
+    }
+    free(indirects);
     local_names_free(&locals);
     free(vars);
     free(funcs);
@@ -8572,8 +8726,9 @@ static void caller_preview(Project *p, const CallEdge *e, char *buf,
 size_t size)
 {
     Symbol *s = &p->syms[e->caller];
-    snprintf(buf, size, "%s%s", e->is_reference ? "[ref] " : "",
-    s->signature);
+    const char *tag = e->is_indirect ? "[indirect] " :
+                      (e->is_reference ? "[ref] " : "");
+    snprintf(buf, size, "%s%s", tag, s->signature);
 }
 
 static void caller_tree_walk(Project *p, const CallGraph *g, int symbol_index,
@@ -8592,15 +8747,20 @@ LocationList *out, int *nodes)
             continue;
             if (e->is_reference != (pass == 0))
             continue;
-            if (int_contains(seen, e->caller))
-            continue;
-            intlist_push(seen, e->caller);
             caller_preview(p, e, preview, sizeof(preview));
             loclist_push_depth(out, e->file_index, e->line, e->col,
             depth + 1, preview);
             (*nodes)++;
-            caller_tree_walk(p, g, e->caller, depth + 1, max_depth, seen,
-            out, nodes);
+            /*
+             * Several call/reference sites can share one caller symbol.
+             * Keep every site, but expand each caller only once so cycles
+             * stay bounded.
+             */
+            if (!int_contains(seen, e->caller)) {
+                intlist_push(seen, e->caller);
+                caller_tree_walk(p, g, e->caller, depth + 1, max_depth, seen,
+                out, nodes);
+            }
         }
     }
 }
@@ -8638,16 +8798,24 @@ int max_depth)
             int caller = enclosing_function(p, refs.items[i].file_index,
             refs.items[i].line);
             Symbol *s;
-            if (caller < 0 || int_contains(&seen, caller))
+            if (caller < 0 || int_contains(&callers, caller))
             continue;
-            intlist_push(&seen, caller);
+            intlist_push(&callers, caller);
             s = &p->syms[caller];
             loclist_push_depth(out, refs.items[i].file_index,
             refs.items[i].line, refs.items[i].col, 1,
             s->signature);
             nodes++;
-            caller_tree_walk(p, graph, caller, 1, max_depth, &seen, out,
-            &nodes);
+            /*
+             * A variable use is reported once per enclosing function.
+             * Expand a caller subtree only once so cyclic registrations
+             * cannot loop forever.
+             */
+            if (!int_contains(&seen, caller)) {
+                intlist_push(&seen, caller);
+                caller_tree_walk(p, graph, caller, 1, max_depth, &seen, out,
+                &nodes);
+            }
         }
         intlist_free(&callers);
         loclist_free(&refs);
@@ -8660,7 +8828,6 @@ bool project_context(Project *p, int symbol_index, SymbolContext *ctx)
 {
     Symbol *sym;
     LocationList refs;
-    IntList caller_ids;
     IntList callee_ids;
     CallGraph *graph;
     size_t i;
@@ -8677,12 +8844,10 @@ bool project_context(Project *p, int symbol_index, SymbolContext *ctx)
     project_find_refs(p, sym->name, &refs);
     ctx->ref_count = (int)refs.count;
 
-    intlist_init(&caller_ids);
     intlist_init(&callee_ids);
     graph = project_call_graph(p);
     if (!graph) {
         loclist_free(&refs);
-        intlist_free(&caller_ids);
         intlist_free(&callee_ids);
         return false;
     }
@@ -8695,9 +8860,11 @@ bool project_context(Project *p, int symbol_index, SymbolContext *ctx)
                 continue;
                 if (e->is_reference != (pass == 0))
                 continue;
-                if (int_contains(&caller_ids, e->caller))
-                continue;
-                intlist_push(&caller_ids, e->caller);
+                /*
+                 * Keep one node per call/reference site.  A caller symbol
+                 * may invoke the same callee from several lines (for
+                 * example multiple entries in one registration table).
+                 */
                 caller_preview(p, e, preview, sizeof(preview));
                 loclist_push(&ctx->callers, e->file_index, e->line, e->col,
                 preview);
@@ -8705,8 +8872,13 @@ bool project_context(Project *p, int symbol_index, SymbolContext *ctx)
         }
         graph_callees(graph, symbol_index, &callee_ids);
     } else {
-        /* For variables, the "callers" are the functions containing a
-        * reference to the variable; use the reference itself as the site. */
+        /*
+         * For variables, the "callers" are the functions containing a
+         * reference to the variable; use the first reference in each
+         * function as the site so repeated uses do not duplicate nodes.
+         */
+        IntList caller_ids;
+        intlist_init(&caller_ids);
         for (i = 0; i < refs.count; i++) {
             int caller = enclosing_function(p, refs.items[i].file_index,
             refs.items[i].line);
@@ -8719,11 +8891,11 @@ bool project_context(Project *p, int symbol_index, SymbolContext *ctx)
             refs.items[i].line, refs.items[i].col,
             cs->signature);
         }
+        intlist_free(&caller_ids);
     }
     for (i = 0; i < callee_ids.count; i++)
     intlist_push(&ctx->callees, callee_ids.items[i]);
     loclist_free(&refs);
-    intlist_free(&caller_ids);
     intlist_free(&callee_ids);
     return true;
 }

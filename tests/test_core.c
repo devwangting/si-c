@@ -945,6 +945,113 @@ static void test_project(const char *root)
         }
         {
             /*
+             * One table can register the same handler twice.  Both entries
+             * are distinct call sites even though the caller is the same
+             * variable symbol.
+             */
+            int xi_idx = -1;
+            IntList xids;
+            SymbolContext xctx;
+            LocationList xtree;
+            int lines[2] = {-1, -1};
+            size_t j;
+            bool saw_dupe_table = false;
+            intlist_init(&xids);
+            project_find_symbols(&p, "demo_handler_xi", &xids);
+            for (j = 0; j < xids.count; j++) {
+                if (p.syms[xids.items[j]].kind == SYM_FUNCTION)
+                    xi_idx = (int)xids.items[j];
+            }
+            intlist_free(&xids);
+            check(xi_idx >= 0, "duplicate table handler found");
+            if (xi_idx >= 0) {
+                check(project_context(&p, xi_idx, &xctx),
+                      "duplicate table handler context");
+                check(xctx.callers.count == 2,
+                      "duplicate table entries keep both ref sites");
+                for (j = 0; j < xctx.callers.count; j++) {
+                    const char *p = xctx.callers.items[j].preview;
+                    if (p && strstr(p, "demo_dupe_table") != NULL)
+                        saw_dupe_table = true;
+                }
+                check(saw_dupe_table,
+                      "duplicate table ref sites name the table");
+                symbol_context_free(&xctx);
+                check(project_caller_tree(&p, xi_idx, &xtree, 8),
+                      "duplicate table handler caller tree");
+                check(xtree.count == 2,
+                      "duplicate table handler keeps two caller nodes");
+                for (j = 0; j < xtree.count && j < 2; j++)
+                    lines[j] = xtree.items[j].line;
+                check(lines[0] > 0 && lines[1] > 0 && lines[0] != lines[1],
+                      "duplicate table caller nodes point at distinct lines");
+                loclist_free(&xtree);
+            }
+        }
+        {
+            /*
+             * `demo_dispatch_table[idx].fn(1)` is a call through a global
+             * function-pointer table.  The target must have both the table
+             * registration [ref] and the dispatch caller [indirect].
+             */
+            int dispatch_idx = -1;
+            IntList dids;
+            SymbolContext dctx;
+            LocationList dtree;
+            size_t j;
+            bool saw_registration = false;
+            bool saw_indirect = false;
+            bool saw_dispatch_caller = false;
+            intlist_init(&dids);
+            project_find_symbols(&p, "demo_dispatch_target", &dids);
+            for (j = 0; j < dids.count; j++) {
+                if (p.syms[dids.items[j]].kind == SYM_FUNCTION)
+                    dispatch_idx = (int)dids.items[j];
+            }
+            intlist_free(&dids);
+            check(dispatch_idx >= 0, "indirect dispatch target found");
+            if (dispatch_idx >= 0) {
+                check(project_context(&p, dispatch_idx, &dctx),
+                      "indirect dispatch target context");
+                check(dctx.callers.count == 2,
+                      "indirect dispatch keeps registration and call");
+                for (j = 0; j < dctx.callers.count; j++) {
+                    const char *p = dctx.callers.items[j].preview;
+                    if (!p)
+                        continue;
+                    if (strstr(p, "demo_dispatch_table") != NULL)
+                        saw_registration = true;
+                    if (strstr(p, "[indirect]") != NULL &&
+                        strstr(p, "demo_dispatch_call") != NULL) {
+                        saw_indirect = true;
+                        saw_dispatch_caller = true;
+                    }
+                }
+                check(saw_registration,
+                      "indirect dispatch keeps the table registration");
+                check(saw_dispatch_caller,
+                      "indirect dispatch names the calling function");
+                check(saw_indirect,
+                      "indirect dispatch call is marked [indirect]");
+                symbol_context_free(&dctx);
+                check(project_caller_tree(&p, dispatch_idx, &dtree, 8),
+                      "indirect dispatch caller tree");
+                check(dtree.count == 2,
+                      "indirect dispatch tree has two caller nodes");
+                saw_indirect = false;
+                for (j = 0; j < dtree.count; j++) {
+                    const char *p = dtree.items[j].preview;
+                    if (p && strstr(p, "[indirect]") != NULL &&
+                        strstr(p, "demo_dispatch_call") != NULL)
+                        saw_indirect = true;
+                }
+                check(saw_indirect,
+                      "indirect dispatch tree marks the dispatch caller");
+                loclist_free(&dtree);
+            }
+        }
+        {
+            /*
              * An array dimension macro is not the variable that owns the
              * initializer: static table[MAX] = { handler } must attribute the
              * reference to the table, not to MAX.
@@ -3049,6 +3156,40 @@ static void test_project(const char *root)
                     check(cached_ref, "cached reference marker preserved");
                 }
                 symbol_context_free(&cctx);
+            }
+        }
+        {
+            IntList iids;
+            int di_idx = -1;
+            size_t j;
+            intlist_init(&iids);
+            project_find_symbols(&cached, "demo_dispatch_target", &iids);
+            for (j = 0; j < iids.count; j++) {
+                if (cached.syms[iids.items[j]].kind == SYM_FUNCTION)
+                    di_idx = (int)iids.items[j];
+            }
+            intlist_free(&iids);
+            check(di_idx >= 0, "cached indirect dispatch target found");
+            if (di_idx >= 0) {
+                SymbolContext ictx;
+                bool cached_indirect = false;
+                bool cached_dispatcher = false;
+                check(project_context(&cached, di_idx, &ictx),
+                      "cached indirect dispatch context");
+                for (j = 0; j < ictx.callers.count; j++) {
+                    const char *pv = ictx.callers.items[j].preview;
+                    if (!pv)
+                        continue;
+                    if (strstr(pv, "[indirect]") != NULL)
+                        cached_indirect = true;
+                    if (strstr(pv, "demo_dispatch_call") != NULL)
+                        cached_dispatcher = true;
+                }
+                check(cached_indirect,
+                      "cache preserves [indirect] marker");
+                check(cached_dispatcher,
+                      "cache preserves indirect dispatcher");
+                symbol_context_free(&ictx);
             }
         }
         project_free(&cached);

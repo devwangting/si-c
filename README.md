@@ -46,7 +46,9 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   `take(handler)` / `take((handler))`, `std::thread` arguments, and file-scope
   registration tables such as `{"name", handler}`; the declared table is the caller,
   and identifiers inside array dimensions are not mistaken for it), so signal registration,
-  callbacks, and function-pointer assignments also show up in CALL FLOW; supports multiple
+  callbacks, and function-pointer assignments also show up in CALL FLOW. A call through a
+  global table member (`table[i].fn(...)`) is resolved to the functions registered in that
+  table and marked `[indirect]`; supports multiple
   call levels, cycle detection, and choosing among same-named functions. Boxes show
   `Class::method` qualified names; same-named methods prefer the explicit qualifier at the
   call site, then the caller's class; free functions prefer the same file, then the
@@ -114,7 +116,7 @@ recommended, preferably with 256 colors; 16-color terminals degrade automaticall
   validated by file size and mtime to avoid repeated indexing.
 - **Recent projects**: launched without arguments, shows a list of recently opened/created
   projects instead of opening the last project automatically.
-- **Command-line batch mode**: `--index`, `--files`, `--symbols`, `--refs`, `--search`.
+- **Command-line batch mode**: `--index`, `--files`, `--symbols`, `--refs`, `--search`, `--relations`.
 - **macOS Option key support**: Option acts as Alt, and the symbols produced by the default
   keyboard layout are recognized.
 
@@ -233,6 +235,7 @@ or quick checks:
 ./si --symbols=main .
 ./si --refs=vec_push .
 ./si --search="VEC_OK" .
+./si --relations .          # build and cache CALL FLOW relations
 ./si --theme=win95 .
 ```
 
@@ -243,11 +246,21 @@ or quick checks:
 | `--symbols[=PATTERN]` | List symbols, with case-insensitive substring filtering |
 | `--refs=NAME` | List references to `NAME` |
 | `--search=TEXT` | Search project text |
+| `--relations` | Build call/variable relation tables and save them to `.si-index` |
 | `--theme=win95\|dark\|light` | Select the UI theme (win95 is the default) |
 | `--version` | Print the version |
 | `--help` | Show command-line help |
 
 `--refs` / `--search` read saved content from disk and do not include unsaved buffers.
+`--relations` is the only batch mode that writes `.si-index`; it is handy on Windows
+terminals that intercept `Alt+R`:
+
+```sh
+si --relations D:\path\to\NETIS\APP
+si D:\path\to\NETIS\APP
+```
+
+The second command loads the cached relations, so CALL FLOW is ready immediately.
 
 ## Keyboard shortcuts
 
@@ -264,8 +277,8 @@ or quick checks:
 | `Tab` / `Shift+Tab` | Cycle through the five panels |
 | `Ctrl+T` | Cycle focus |
 | `Alt/Option+M` | Open the top drop-down menu |
-| `Alt/Option+R` | Rebuild function/variable/call relation tables |
-| `F5` | Rescan the project and rebuild the index |
+| `Alt/Option+R` | Rebuild function/variable/call relation tables (some Windows terminals intercept Alt+letter; use **Project > Build Relations** or `Ctrl+R` instead) |
+| `F5` | Rescan the project and rebuild the index; relation tables are rebuilt automatically if they were built before |
 | `Ctrl+F5` | Compile the whole project (Compile menu) |
 | `F10` / `Ctrl+F10` | Navigate back / forward |
 | `Alt/Option+←/→` | Navigate back / forward |
@@ -288,7 +301,7 @@ active, `Tab` focuses that list instead; `Esc` closes the list and returns to ed
 | `Ctrl+P` | Project-wide symbol search (live filtering) |
 | `Alt/Option+G` | Project-wide text search |
 | `Ctrl+G` / `Ctrl+L` | Go to a specific line |
-| `Ctrl+R` | Show the current symbol's context/call relations in the right column |
+| `Ctrl+R` | Show the current symbol's context/call relations; if the relation tables are missing, build them first |
 | `Ctrl+O` | Open a project directory |
 | `Ctrl+N` | Create a new project |
 | `Enter` | Open a file / jump to the selected symbol |
@@ -413,8 +426,12 @@ browsing and full semantic analysis.
 - When there are more than 2,000 files or the directory depth exceeds 12, the call
   graph/variable relation tables are not built automatically at startup; a
   `LARGE PROJECT` prompt is shown instead:
-  - `Enter` / `Esc`: browse the code first without building the relation tables;
-  - `Alt/Option+R`: build immediately, then show a confirmation window when done.
+  - `Enter`: build the relation tables immediately, then show a confirmation window;
+  - `Esc`: browse the code first without building the relation tables;
+  - `Alt/Option+R`: build immediately (when the terminal passes Alt+letter);
+  - **Project > Build Relations** or `Ctrl+R` on a symbol: build later. On Windows,
+    the terminal may intercept `Alt+R`, so the menu item or `Ctrl+R` is the
+    reliable path.
 - Scanning/parsing progress is shown during indexing; `Esc` / `Ctrl+C` cancels.
 
 ### Call chains
@@ -431,14 +448,16 @@ bottom-right shows:
 - same-named definitions appear as a non-modal candidate list in the CODE panel;
   `Tab` focuses it from the editor, `Up` / `Down` previews each candidate, and
   `Esc` closes it;
-- pressing `Ctrl+R` directly also refreshes the context of the current symbol.
+- pressing `Ctrl+R` also refreshes the context of the current symbol; when the
+  relation tables have not been built yet, it queues their build first (the
+  `LARGE PROJECT` prompt's `Enter` does the same).
 
 The symbol lookup is debounced while the cursor is moving: SYMBOL INFO and CALL FLOW
 refresh about 0.5 seconds after the cursor stops, so holding an arrow key or scrolling
 through code does not run a lookup for every keystroke.
 
 When the relation tables have not been built, CALL FLOW shows `RELATION INDEX NOT BUILT`
-and `Press Alt/Option+R to build call/variable tables`; it does not rebuild silently.
+and `Press Ctrl+R, or use Project > Build Relations`; it does not rebuild silently.
 
 ### Symbol info / CODE panel
 
@@ -599,9 +618,9 @@ make clean && make -j && make test
 Results:
 
 ```text
-test_core: 1115 checks, 0 failures
+test_core: 1144 checks, 0 failures
 test_keys:  35 checks, 0 failures
-ui_smoke:  525 checks, 0 failures
+ui_smoke:  535 checks, 0 failures
 ```
 
 On macOS, `test_keys` also includes Option-key cases, so the check count differs from this
@@ -642,9 +661,12 @@ for development and testing and is not a primary target platform.
   variable in an unrelated file is not consulted. Without an `#else`,
   `#ifdef __cplusplus` (or `#ifndef __cplusplus` in C++) is treated as an
   inactive language guard, so an `extern "C" {` inside it does not push
-  following file-scope tables to depth 1. Indirect relations such as
-  assigning `handler` to `auto h = handler;` and registering `h` later are not
-  followed.
+  following file-scope tables to depth 1. A call through a global table member
+  (`table[i].fn(...)`) is matched to every function referenced by that table's
+  initializer and marked `[indirect]`; the index expression is not evaluated,
+  so a table with several function-pointer members can over-approximate.
+  Indirect relations that first copy `handler` into a local variable
+  (`auto h = handler;`) and register `h` later are not followed.
 - A same-file function-like macro defined at or before a use suppresses a call or
   `[ref]` edge for that name; macros from other files are not applied because include
   order is unknown. `obj.member` and `obj->member` never select a free function, and a

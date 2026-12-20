@@ -11,7 +11,8 @@ typedef enum {
     MODE_FILES,
     MODE_SYMBOLS,
     MODE_REFS,
-    MODE_SEARCH
+    MODE_SEARCH,
+    MODE_RELATIONS
 } RunMode;
 
 static void usage(FILE *out)
@@ -26,6 +27,7 @@ static void usage(FILE *out)
             "  --symbols[=PATTERN]  list symbols (case-insensitive substring)\n"
             "  --refs=NAME          list references to NAME, then exit\n"
             "  --search=TEXT        search project text, then exit\n"
+            "  --relations          build and cache call/variable relations\n"
             "  --theme=NAME         win95 (default), dark, or light\n"
             "  --version            print version\n"
             "  --help               show this help\n\n"
@@ -81,6 +83,8 @@ static int parse_args(int argc, char **argv, RunMode *mode, const char **path,
         } else if (strncmp(arg, "--search=", 9) == 0) {
             *mode = MODE_SEARCH;
             *pattern = arg + 9;
+        } else if (strcmp(arg, "--relations") == 0) {
+            *mode = MODE_RELATIONS;
         } else if (strncmp(arg, "--theme=", 8) == 0) {
             *theme = arg + 8;
         } else if (arg[0] == '-') {
@@ -234,7 +238,33 @@ int main(int argc, char **argv)
         free(initial);
         return 1;
     }
-    if (mode == MODE_INDEX) {
+    if (mode == MODE_RELATIONS) {
+        if (!project_build_relations(&project, NULL, NULL, &err)) {
+            fprintf(stderr, "si: %s\n",
+                    err ? err : "cannot build relations");
+            free(err);
+            project_free(&project);
+            free(root);
+            free(initial);
+            return 1;
+        }
+        if (!project_cache_save(&project, &err)) {
+            fprintf(stderr, "si: cannot save index: %s\n",
+                    err ? err : "unknown error");
+            free(err);
+            project_free(&project);
+            free(root);
+            free(initial);
+            return 1;
+        }
+        printf("files: %lu\n", (unsigned long)project.file_count);
+        printf("symbols: %lu\n", (unsigned long)project.sym_count);
+        printf("edges: %lu\n",
+               (unsigned long)project_call_edge_count(&project));
+        printf("variable uses: %lu\n",
+               (unsigned long)project_var_use_count(&project));
+        printf("relations saved to .si-index\n");
+    } else if (mode == MODE_INDEX) {
         print_index(&project);
     } else if (mode == MODE_FILES) {
         print_files(&project);

@@ -111,6 +111,27 @@ static void app_schedule_relations(App *a)
     a->relations_pending = true;
 }
 
+/*
+ * Queue a relation rebuild from an explicit user action.  This is the
+ * escape hatch when Alt+R is swallowed by the terminal (notably on
+ * Windows) or when F5 has just discarded the old relation tables.
+ */
+static void app_relations_request(App *a)
+{
+    if (!a->project.root || a->project.file_count == 0) {
+        app_set_status(a, "No project to build relations for");
+        return;
+    }
+    if (a->relation_building)
+        return;
+    a->relations_large_prompt = false;
+    a->relations_large_skipped = false;
+    a->relation_ready_prompt = false;
+    a->context_need_relations = false;
+    a->relations_pending = true;
+    app_set_status(a, "Building relation tables...");
+}
+
 /* ------------------------------------------------------------------ */
 /* Theme / layout                                                      */
 /* ------------------------------------------------------------------ */
@@ -4889,11 +4910,11 @@ static void app_show_context_for(App *a, int best, const char *word)
         a->view.kind = VIEW_CONTEXT;
         snprintf(a->view.title, sizeof(a->view.title), "CALL FLOW  %s", word);
         view_add_header(&a->view,
-        "  RELATION INDEX NOT BUILT - press Alt/Opt+R");
+        "  RELATION INDEX NOT BUILT - press Ctrl+R or use Project > Build Relations");
         a->sym_sel = 0;
         a->sym_scroll = 0;
         app_set_status(a,
-        "Relation index not built: press Alt/Opt+R to build call/variable tables");
+        "Relation index not built: press Ctrl+R or use Project > Build Relations");
         return;
     }
     a->context_need_relations = false;
@@ -5128,10 +5149,12 @@ static void app_reload_project(App *a)
     Project np;
     ProgressCtx pctx;
     char *err = NULL;
+    bool had_relations;
     if (!root) {
         app_set_status(a, "No project root to reload");
         return;
     }
+    had_relations = project_relations_ready(&a->project);
     app_set_status(a, "Reindexing %s ...", root);
     pctx.root = root;
     if (!project_load(&np, root, index_progress, &pctx, &err)) {
@@ -5167,6 +5190,16 @@ static void app_reload_project(App *a)
     a->info_line = -1;
     app_update_info(a);
     app_schedule_relations(a);
+    /*
+     * F5 must not silently drop relation tables that were already built.
+     * Rebuild them even for a large project; if they were never built,
+     * keep the large-project prompt so startup stays responsive.
+     */
+    if (had_relations && !a->project.relations_ready) {
+        a->relations_large_prompt = false;
+        a->relations_large_skipped = false;
+        a->relations_pending = true;
+    }
     app_set_status(a, "Indexed %lu files, %lu symbols",
     (unsigned long)a->project.file_count,
     (unsigned long)a->project.sym_count);
@@ -7244,17 +7277,19 @@ enum {
     MENU_HELP,
     MENU_QUIT,
     MENU_COMPILE,
+    MENU_BUILD_RELATIONS,
     MENU_COUNT
 };
 
-static const int menu_group_actions[APP_MENU_GROUPS][4] = {
-    { MENU_OPEN_PROJECT, MENU_NEW_PROJECT, MENU_SAVE, MENU_SAVE_ALL },
-    { MENU_BACK, MENU_FORWARD, -1, -1 },
-    { MENU_COMPILE, -1, -1, -1 },
-    { MENU_FORMAT, -1, -1, -1 },
-    { MENU_HELP, MENU_QUIT, -1, -1 }
+static const int menu_group_actions[APP_MENU_GROUPS][5] = {
+    { MENU_OPEN_PROJECT, MENU_NEW_PROJECT, MENU_SAVE, MENU_SAVE_ALL,
+      MENU_BUILD_RELATIONS },
+    { MENU_BACK, MENU_FORWARD, -1, -1, -1 },
+    { MENU_COMPILE, -1, -1, -1, -1 },
+    { MENU_FORMAT, -1, -1, -1, -1 },
+    { MENU_HELP, MENU_QUIT, -1, -1, -1 }
 };
-static const int menu_group_sizes[APP_MENU_GROUPS] = { 4, 2, 1, 1, 2 };
+static const int menu_group_sizes[APP_MENU_GROUPS] = { 5, 2, 1, 1, 2 };
 static const char *const menu_group_names[APP_MENU_GROUPS] = {
     "Project", "Navigate", "Compile", "Format", "Help"
 };
@@ -7268,11 +7303,12 @@ static const char *const menu_labels[MENU_COUNT] = {
     "Save All Files",
     "Help",
     "Quit",
-    "Compile Project"
+    "Compile Project",
+    "Build Relations"
 };
 static const char *const menu_keys[MENU_COUNT] = {
     "Ctrl+O", "Ctrl+N", "F10", "Ctrl+F10", "F6", "Ctrl+S", "",
-    "Ctrl+H", "Ctrl+Q", "Ctrl+F5"
+    "Ctrl+H", "Ctrl+Q", "Ctrl+F5", ""
 };
 
 void app_menu_tab_layout(App *a, int xs[APP_MENU_GROUPS],
@@ -7406,6 +7442,9 @@ static void app_menu_execute(App *a, int action)
         break;
         case MENU_COMPILE:
         app_compile_begin(a);
+        break;
+        case MENU_BUILD_RELATIONS:
+        app_relations_request(a);
         break;
         default:
         break;
@@ -8850,20 +8889,27 @@ static void app_handle_key(App *a, KeyEvent *ev)
     if (a->relation_building)
     return;
     if (a->relations_large_prompt) {
-        if (ev->code == KEY_ALT_CHAR &&
-        (ev->text[0] == 'r' || ev->text[0] == 'R'))
-        {
-            a->relations_large_prompt = false;
+        bool build = false;
+        if (ev->code == KEY_ENTER ||
+        (ev->code == KEY_ALT_CHAR &&
+        (ev->text[0] == 'r' || ev->text[0] == 'R')))
+        build = true;
+        else if (ev->code == KEY_ESC ||
+        (ev->code == KEY_MOUSE && ev->mouse_button <= 2))
+        build = false;
+        else if (ev->code == 17) { /* Ctrl+Q */
+            a->quit = true;
+            return;
+        } else {
+            return;
+        }
+        a->relations_large_prompt = false;
+        if (build) {
             a->relations_pending = true;
             app_set_status(a, "Building relation tables...");
-        } else if (ev->code == KEY_ENTER || ev->code == KEY_ESC ||
-        (ev->code == KEY_MOUSE && ev->mouse_button <= 2))
-        {
-            a->relations_large_prompt = false;
+        } else {
             app_set_status(a,
-            "Large project: relations skipped (Alt/Opt+R builds them)");
-        } else if (ev->code == 17) { /* Ctrl+Q */
-            a->quit = true;
+            "Large project: relations skipped (Project > Build Relations)");
         }
         return;
     }
@@ -9094,7 +9140,15 @@ static void app_handle_key(App *a, KeyEvent *ev)
     }
     if (ev->code == 18) { /* Ctrl+R */
         a->focus = FOCUS_EDITOR;
+        a->context_need_relations = false;
         app_show_context(a);
+        /*
+         * Ctrl+R is the keyboard fallback for Alt+R on terminals that
+         * intercept Alt+letter (Windows).  Only build when the context
+         * actually needs the relation tables; local variables do not.
+         */
+        if (a->context_need_relations)
+            app_relations_request(a);
         return;
     }
     if (ev->code == KEY_TAB) {
@@ -9588,6 +9642,16 @@ int initial_cursor)
                 a.live_context_line = -1;
                 a.live_context_word[0] = '\0';
                 a.relation_ready_prompt = true;
+                /*
+                 * If CALL FLOW was showing "RELATION INDEX NOT BUILT",
+                 * refresh it now so the new callers appear as soon as the
+                 * READY dialog is dismissed.
+                 */
+                if (a.view.kind == VIEW_CONTEXT && a.context_sym >= 0 &&
+                (size_t)a.context_sym < a.project.sym_count) {
+                    Symbol *cs = &a.project.syms[a.context_sym];
+                    app_show_context_for(&a, a.context_sym, cs->name);
+                }
                 {
                     char *cerr = NULL;
                     char *cpath = a.project.root
